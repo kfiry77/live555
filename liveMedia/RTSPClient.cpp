@@ -11,57 +11,19 @@ more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
-59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 // "liveMedia"
-// Copyright (c) 1996-2005 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
 // A generic RTSP client
 // Implementation
 
 #include "RTSPClient.hh"
 #include "RTSPCommon.hh"
 #include "Base64.hh"
+#include "Locale.hh"
 #include <GroupsockHelper.hh>
 #include "our_md5.h"
-#ifdef SUPPORT_REAL_RTSP
-#include "../RealRTSP/include/RealRTSP.hh"
-#endif
-
-// Experimental support for temporarily setting the locale (e.g., to POSIX,
-// for parsing or printing floating-point numbers in protocol headers).
-#ifdef USE_LOCALE
-#include <locale.h>
-#else
-#ifndef LC_NUMERIC
-#define LC_NUMERIC 0
-#endif
-#endif
-
-class Locale {
-public:
-  Locale(char const* newLocale, int category = LC_NUMERIC)
-    : fCategory(category) {
-#ifdef USE_LOCALE
-    fPrevLocale = strDup(setlocale(category, NULL));
-    setlocale(category, newLocale);
-#endif
-  }
-
-  virtual ~Locale() {
-#ifdef USE_LOCALE
-    if (fPrevLocale != NULL) {
-      setlocale(fCategory, fPrevLocale);
-      delete[] fPrevLocale;
-    }
-#endif
-  }
-
-private:
-  int fCategory;
-  char* fPrevLocale;
-};
-
-
 
 ////////// RTSPClient //////////
 
@@ -90,20 +52,15 @@ Boolean RTSPClient::lookupByName(UsageEnvironment& env,
   return True;
 }
 
-unsigned RTSPClient::fCSeq = 0;
-
 RTSPClient::RTSPClient(UsageEnvironment& env,
 		       int verbosityLevel, char const* applicationName,
 		       portNumBits tunnelOverHTTPPortNum)
   : Medium(env),
     fVerbosityLevel(verbosityLevel),
     fTunnelOverHTTPPortNum(tunnelOverHTTPPortNum),
-    fInputSocketNum(-1), fOutputSocketNum(-1), fServerAddress(0),
+    fInputSocketNum(-1), fOutputSocketNum(-1), fServerAddress(0), fCSeq(0),
     fBaseURL(NULL), fTCPStreamIdCount(0), fLastSessionId(NULL),
     fSessionTimeoutParameter(0),
-#ifdef SUPPORT_REAL_RTSP
-    fRealChallengeStr(NULL), fRealETagStr(NULL),
-#endif
     fServerIsKasenna(False), fKasennaContentType(NULL),
     fServerIsMicrosoft(False)
 {
@@ -135,7 +92,7 @@ void RTSPClient::setUserAgentString(char const* userAgentStr) {
 
   // Change the existing user agent header string:
   char const* const formatStr = "User-Agent: %s\r\n";
-  unsigned headerSize = strlen(formatStr) + strlen(userAgentStr);
+  unsigned const headerSize = strlen(formatStr) + strlen(userAgentStr) + 1;
   delete[] fUserAgentHeaderStr;
   fUserAgentHeaderStr = new char[headerSize];
   sprintf(fUserAgentHeaderStr, formatStr, userAgentStr);
@@ -143,8 +100,9 @@ void RTSPClient::setUserAgentString(char const* userAgentStr) {
 }
 
 RTSPClient::~RTSPClient() {
+  envir().taskScheduler().turnOffBackgroundReadHandling(fInputSocketNum); // must be called before:
   reset();
-  envir().taskScheduler().turnOffBackgroundReadHandling(fInputSocketNum);
+
   delete[] fResponseBuffer;
   delete[] fUserAgentHeaderStr;
 }
@@ -170,20 +128,21 @@ void RTSPClient::reset() {
   fCurrentAuthenticator.reset();
 
   delete[] fKasennaContentType; fKasennaContentType = NULL;
-#ifdef SUPPORT_REAL_RTSP
-  delete[] fRealChallengeStr; fRealChallengeStr = NULL;
-  delete[] fRealETagStr; fRealETagStr = NULL;
-#endif
   delete[] fLastSessionId; fLastSessionId = NULL;
 }
 
 static char* getLine(char* startOfLine) {
   // returns the start of the next line, or NULL if none
   for (char* ptr = startOfLine; *ptr != '\0'; ++ptr) {
+    // Check for the end of line: \r\n (but also accept \r or \n by itself):
     if (*ptr == '\r' || *ptr == '\n') {
       // We found the end of the line
-      *ptr++ = '\0';
-      if (*ptr == '\n') ++ptr;
+      if (*ptr == '\r') {
+	*ptr++ = '\0';
+	if (*ptr == '\n') ++ptr;
+      } else {
+        *ptr++ = '\0';
+      }
       return ptr;
     }
   }
@@ -192,20 +151,20 @@ static char* getLine(char* startOfLine) {
 }
 
 char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
-			      Boolean allowKasennaProtocol) {
+			      Boolean allowKasennaProtocol, int timeout) {
   char* cmd = NULL;
   fDescribeStatusCode = 0;
-  do {  
+  do {
     // First, check whether "url" contains a username:password to be used:
     char* username; char* password;
     if (authenticator == NULL
 	&& parseRTSPURLUsernamePassword(url, username, password)) {
-      char* result = describeWithPassword(url, username, password);
+      char* result = describeWithPassword(url, username, password, allowKasennaProtocol, timeout);
       delete[] username; delete[] password; // they were dynamically allocated
       return result;
     }
 
-    if (!openConnectionFromURL(url, authenticator)) break;
+    if (!openConnectionFromURL(url, authenticator, timeout)) break;
 
     // Send the DESCRIBE command:
 
@@ -219,15 +178,12 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
       : "Accept: application/sdp\r\n";
 
     // (Later implement more, as specified in the RTSP spec, sec D.1 #####)
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "DESCRIBE %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "%s"
       "%s"
       "%s"
-#ifdef SUPPORT_REAL_RTSP
-      REAL_DESCRIBE_HEADERS
-#endif
       "\r\n";
     unsigned cmdSize = strlen(cmdFmt)
       + strlen(url)
@@ -256,9 +212,6 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
     // we can handle.
     Boolean wantRedirection = False;
     char* redirectionURL = NULL;
-#ifdef SUPPORT_REAL_RTSP
-    delete[] fRealETagStr; fRealETagStr = new char[fResponseBufferSize];
-#endif
     if (responseCode == 301 || responseCode == 302) {
       wantRedirection = True;
       redirectionURL = new char[fResponseBufferSize]; // ensures enough space
@@ -268,11 +221,12 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
       break;
     }
 
-    // Skip every subsequent header line, until we see a blank line
+    // Skip over subsequent header lines, until we see a blank line.
     // The remaining data is assumed to be the SDP descriptor that we want.
-    // We should really do some checking on the headers here - e.g., to
-    // check for "Content-type: application/sdp", "Content-base",
-    // "Content-location", "CSeq", etc. #####
+    // While skipping over the header lines, we also check for certain headers
+    // that we recognize.
+    // (We should also check for "Content-type: application/sdp",
+    // "Content-location", "CSeq", etc.) #####
     char* serverType = new char[fResponseBufferSize]; // ensures enough space
     int contentLength = -1;
     char* lineStart;
@@ -290,13 +244,17 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 			       lineStart, "\"");
 	  break;
 	}
+      } else if (strncmp(lineStart, "Content-Base:", 13) == 0) {
+	int cbIndex = 13;
+
+	while (lineStart[cbIndex] == ' ' || lineStart[cbIndex] == '\t') ++cbIndex;
+	if (lineStart[cbIndex] != '\0'/*sanity check*/) {
+	  delete[] fBaseURL; fBaseURL = strDup(&lineStart[cbIndex]);
+	}
       } else if (sscanf(lineStart, "Server: %s", serverType) == 1) {
 	if (strncmp(serverType, "Kasenna", 7) == 0) fServerIsKasenna = True;
 	if (strncmp(serverType, "WMServer", 8) == 0) fServerIsMicrosoft = True;
-#ifdef SUPPORT_REAL_RTSP
-      } else if (sscanf(lineStart, "ETag: %s", fRealETagStr) == 1) {
-#endif
-      } else if (wantRedirection) { 
+      } else if (wantRedirection) {
 	if (sscanf(lineStart, "Location: %s", redirectionURL) == 1) {
 	  // Try again with this URL
 	  if (fVerbosityLevel >= 1) {
@@ -304,13 +262,14 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 		    << redirectionURL << "\"\n";
 	  }
 	  reset();
-	  char* result = describeURL(redirectionURL);
+	  char* result = describeURL(redirectionURL, authenticator, allowKasennaProtocol, timeout);
 	  delete[] redirectionURL;
 	  delete[] serverType;
+	  delete[] cmd;
 	  return result;
 	}
       }
-    } 
+    }
     delete[] serverType;
 
     // We're now at the end of the response header lines
@@ -356,7 +315,7 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	  char* ptr = &firstLine[bytesRead];
 	  int bytesRead2 = readSocket(envir(), fInputSocketNum, (unsigned char*)ptr,
 				      numExtraBytesNeeded, fromAddress);
-	  if (bytesRead2 < 0) break;
+	  if (bytesRead2 <= 0) break;
 	  ptr[bytesRead2] = '\0';
 	  if (fVerbosityLevel >= 1) {
 	    envir() << "Read " << bytesRead2 << " extra bytes: "
@@ -395,10 +354,10 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
       delete[] fKasennaContentType;
       fKasennaContentType = new char[fResponseBufferSize]; // ensures enough space
       char* currentPos = bodyStart;
-      
+
       while (strcmp(currentWord, "</MediaDescription>") != 0) {
           sscanf(currentPos, "%s", currentWord);
-	  
+
           if (strcmp(currentWord, "VideoPid") == 0) {
 	    currentPos += strlen(currentWord) + 1;
 	    sscanf(currentPos, "%s", currentWord);
@@ -406,7 +365,7 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	    sscanf(currentPos, "%d", &videoPid);
 	    currentPos += 3;
           }
-	  
+
           if (strcmp(currentWord, "AudioPid") == 0) {
 	    currentPos += strlen(currentWord) + 1;
 	    sscanf(currentPos, "%s", currentWord);
@@ -414,7 +373,7 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	    sscanf(currentPos, "%d", &audioPid);
 	    currentPos += 3;
           }
-	  
+
           if (strcmp(currentWord, "Duration") == 0) {
 	    currentPos += strlen(currentWord) + 1;
 	    sscanf(currentPos, "%s", currentWord);
@@ -422,7 +381,7 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	    sscanf(currentPos, "%llu", &mh_duration);
 	    currentPos += 3;
           }
-	  
+
           if (strcmp(currentWord, "TypeSpecificData") == 0) {
 	    currentPos += strlen(currentWord) + 1;
 	    sscanf(currentPos, "%s", currentWord);
@@ -431,24 +390,24 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	    currentPos += 3;
 	    printf("Kasenna Content Type: %s\n", fKasennaContentType);
           }
-          
+
           currentPos += strlen(currentWord) + 1;
 	}
-      
+
       if (fKasennaContentType != NULL
 	  && strcmp(fKasennaContentType, "PARTNER_41_MPEG-4") == 0) {
-          char* describeSDP = describeURL(url, authenticator, True);
-	  
+          char* describeSDP = describeURL(url, authenticator, True, timeout);
+
 	  delete[] currentWord;
           delete[] cmd;
           return describeSDP;
       }
-      
+
       unsigned char byte1 = fServerAddress & 0x000000ff;
       unsigned char byte2 = (fServerAddress & 0x0000ff00) >>  8;
       unsigned char byte3 = (fServerAddress & 0x00ff0000) >> 16;
       unsigned char byte4 = (fServerAddress & 0xff000000) >> 24;
-      
+
       char const* sdpFmt =
 	"v=0\r\n"
 	"o=NoSpacesAllowed 1 1 IN IP4 %u.%u.%u.%u\r\n"
@@ -471,18 +430,18 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 	      byte1, byte2, byte3, byte4,
 	      mh_duration/1000000,
 	      videoPid);
-      
+
       char* result = strDup(sdpBuf);
       delete[] sdpBuf; delete[] currentWord;
       delete[] cmd;
       return result;
     }
     ////////// END Kasenna BS //////////
-    
+
     delete[] cmd;
     return strDup(bodyStart);
   } while (0);
-  
+
   delete[] cmd;
   if (fDescribeStatusCode == 0) fDescribeStatusCode = 2;
   return NULL;
@@ -490,10 +449,11 @@ char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
 
 char* RTSPClient
 ::describeWithPassword(char const* url,
-		       char const* username, char const* password) {
+		       char const* username, char const* password,
+		       Boolean allowKasennaProtocol, int timeout) {
   Authenticator authenticator;
   authenticator.setUsernameAndPassword(username, password);
-  char* describeResult = describeURL(url, &authenticator);
+  char* describeResult = describeURL(url, &authenticator, allowKasennaProtocol, timeout);
   if (describeResult != NULL) {
     // We are already authorized
     return describeResult;
@@ -506,7 +466,7 @@ char* RTSPClient
   }
 
   // Try again:
-  describeResult = describeURL(url, &authenticator);
+  describeResult = describeURL(url, &authenticator, allowKasennaProtocol, timeout);
   if (describeResult != NULL) {
     // The authenticator worked, so use it in future requests:
     fCurrentAuthenticator = authenticator;
@@ -517,7 +477,8 @@ char* RTSPClient
 
 char* RTSPClient::sendOptionsCmd(char const* url,
 				 char* username, char* password,
-				 Authenticator* authenticator) {
+				 Authenticator* authenticator,
+				 int timeout) {
   char* result = NULL;
   char* cmd = NULL;
   Boolean haveAllocatedAuthenticator = False;
@@ -527,9 +488,9 @@ char* RTSPClient::sendOptionsCmd(char const* url,
       // (and no username,password pair was supplied separately):
       if (username == NULL && password == NULL
 	  && parseRTSPURLUsernamePassword(url, username, password)) {
-	Authenticator authenticator;
-	authenticator.setUsernameAndPassword(username, password);
-	result = sendOptionsCmd(url, username, password, &authenticator);
+	Authenticator newAuthenticator;
+	newAuthenticator.setUsernameAndPassword(username, password);
+	result = sendOptionsCmd(url, username, password, &newAuthenticator, timeout);
 	delete[] username; delete[] password; // they were dynamically allocated
 	break;
       } else if (username != NULL && password != NULL) {
@@ -538,7 +499,7 @@ char* RTSPClient::sendOptionsCmd(char const* url,
 	haveAllocatedAuthenticator = True;
 	authenticator->setUsernameAndPassword(username, password);
 
-	result = sendOptionsCmd(url, username, password, authenticator);
+	result = sendOptionsCmd(url, username, password, authenticator, timeout);
 	if (result != NULL) break; // We are already authorized
 
 	// The "realm" field should have been filled in:
@@ -550,7 +511,7 @@ char* RTSPClient::sendOptionsCmd(char const* url,
       }
     }
 
-    if (!openConnectionFromURL(url, authenticator)) break;
+    if (!openConnectionFromURL(url, authenticator, timeout)) break;
 
     // Send the OPTIONS command:
 
@@ -558,14 +519,11 @@ char* RTSPClient::sendOptionsCmd(char const* url,
     char* authenticatorStr
       = createAuthenticatorString(authenticator, "OPTIONS", url);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "OPTIONS %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "%s"
       "%s"
-#ifdef SUPPORT_REAL_RTSP
-      REAL_OPTIONS_HEADERS
-#endif
       "\r\n";
     unsigned cmdSize = strlen(cmdFmt)
       + strlen(url)
@@ -603,10 +561,6 @@ char* RTSPClient::sendOptionsCmd(char const* url,
 
       if (_strncasecmp(lineStart, "Public: ", 8) == 0) {
 	delete[] result; result = strDup(&lineStart[8]);
-#ifdef SUPPORT_REAL_RTSP
-      } else if (_strncasecmp(lineStart, "RealChallenge1: ", 16) == 0) {
-	delete[] fRealChallengeStr; fRealChallengeStr = strDup(&lineStart[16]);
-#endif
       }
     }
   } while (0);
@@ -627,22 +581,29 @@ static Boolean isAbsoluteURL(char const* url) {
   return False;
 }
 
+char const* RTSPClient::sessionURL(MediaSession const& session) const {
+  char const* url = session.controlPath();
+  if (url == NULL || strcmp(url, "*") == 0) url = fBaseURL;
+
+  return url;
+}
+
 void RTSPClient::constructSubsessionURL(MediaSubsession const& subsession,
 					char const*& prefix,
 					char const*& separator,
 					char const*& suffix) {
   // Figure out what the URL describing "subsession" will look like.
   // The URL is returned in three parts: prefix; separator; suffix
-  //##### NOTE: This code doesn't really do the right thing if "fBaseURL"
+  //##### NOTE: This code doesn't really do the right thing if "sessionURL()"
   // doesn't end with a "/", and "subsession.controlPath()" is relative.
-  // The right thing would have been to truncate "fBaseURL" back to the
+  // The right thing would have been to truncate "sessionURL()" back to the
   // rightmost "/", and then add "subsession.controlPath()".
   // In practice, though, each "DESCRIBE" response typically contains
-  // a "Content-Base:" header that consists of "fBaseURL" followed by
+  // a "Content-Base:" header that consists of "sessionURL()" followed by
   // a "/", in which case this code ends up giving the correct result.
   // However, we should really fix this code to do the right thing, and
   // also check for and use the "Content-Base:" header appropriately. #####
-  prefix = fBaseURL;
+  prefix = sessionURL(subsession.parentSession());
   if (prefix == NULL) prefix = "";
 
   suffix = subsession.controlPath();
@@ -658,10 +619,11 @@ void RTSPClient::constructSubsessionURL(MediaSubsession const& subsession,
 
 Boolean RTSPClient::announceSDPDescription(char const* url,
 					   char const* sdpDescription,
-					   Authenticator* authenticator) {
+					   Authenticator* authenticator,
+					   int timeout) {
   char* cmd = NULL;
   do {
-    if (!openConnectionFromURL(url, authenticator)) break;
+    if (!openConnectionFromURL(url, authenticator, timeout)) break;
 
     // Send the ANNOUNCE command:
 
@@ -670,7 +632,7 @@ Boolean RTSPClient::announceSDPDescription(char const* url,
     char* authenticatorStr
       = createAuthenticatorString(authenticator, "ANNOUNCE", url);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "ANNOUNCE %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Content-Type: application/sdp\r\n"
@@ -719,10 +681,10 @@ Boolean RTSPClient::announceSDPDescription(char const* url,
 
 Boolean RTSPClient
 ::announceWithPassword(char const* url, char const* sdpDescription,
-		       char const* username, char const* password) {
+		       char const* username, char const* password, int timeout) {
   Authenticator authenticator;
   authenticator.setUsernameAndPassword(username, password);
-  if (announceSDPDescription(url, sdpDescription, &authenticator)) {
+  if (announceSDPDescription(url, sdpDescription, &authenticator, timeout)) {
     // We are already authorized
     return True;
   }
@@ -735,7 +697,7 @@ Boolean RTSPClient
 
   // Try again:
   Boolean secondTrySuccess
-    = announceSDPDescription(url, sdpDescription, &authenticator);
+    = announceSDPDescription(url, sdpDescription, &authenticator, timeout);
 
   if (secondTrySuccess) {
     // The authenticator worked, so use it in future requests:
@@ -775,81 +737,14 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
       sessionStr = new char[20+strlen(fLastSessionId)];
       sprintf(sessionStr, "Session: %s\r\n", fLastSessionId);
     } else {
-      sessionStr = "";
+      sessionStr = strDup("");
     }
 
     char* transportStr = NULL;
-#ifdef SUPPORT_REAL_RTSP
-    if (usingRealNetworksChallengeResponse()) {
-      // Use a special "Transport:" header, and also add a 'challenge response'.
-      char challenge2[64];
-      char checksum[34];
-      RealCalculateChallengeResponse(fRealChallengeStr, challenge2, checksum);
-
-      char const* etag = fRealETagStr == NULL ? "" : fRealETagStr;
-
-      char* transportHeader;
-      if (subsession.parentSession().isRealNetworksRDT) {
-	transportHeader = strDup("Transport: x-pn-tng/tcp;mode=play,rtp/avp/unicast;mode=play\r\n");
-      } else {
-	// Use a regular "Transport:" header:
-	char const* transportHeaderFmt
-	  = "Transport: RTP/AVP%s%s=%d-%d\r\n";
-	char const* transportTypeStr;
-	char const* portTypeStr;
-	unsigned short rtpNumber, rtcpNumber;
-	if (streamUsingTCP) { // streaming over the RTSP connection
-	  transportTypeStr = "/TCP;unicast";
-	  portTypeStr = ";interleaved";
-	  rtpNumber = fTCPStreamIdCount++;
-	  rtcpNumber = fTCPStreamIdCount++;
-	} else { // normal RTP streaming
-	  unsigned connectionAddress = subsession.connectionEndpointAddress();
-	  Boolean requestMulticastStreaming = IsMulticastAddress(connectionAddress)
-	    || (connectionAddress == 0 && forceMulticastOnUnspecified);
-	  transportTypeStr = requestMulticastStreaming ? ";multicast" : ";unicast";
-	  portTypeStr = ";client_port";
-	  rtpNumber = subsession.clientPortNum();
-	  if (rtpNumber == 0) {
-	    envir().setResultMsg("Client port number unknown\n");
-	    break;
-	  }
-	  rtcpNumber = rtpNumber + 1;
-	}
-
-	unsigned transportHeaderSize = strlen(transportHeaderFmt)
-	  + strlen(transportTypeStr) + strlen(portTypeStr) + 2*5 /* max port len */;
-	transportHeader = new char[transportHeaderSize];
-	sprintf(transportHeader, transportHeaderFmt,
-		transportTypeStr, portTypeStr, rtpNumber, rtcpNumber);
-      }
-      char const* transportFmt =
-	"%s"
-	"RealChallenge2: %s, sd=%s\r\n"
-	"If-Match: %s\r\n";
-      unsigned transportSize = strlen(transportFmt)
-	+ strlen(transportHeader)
-	+ sizeof challenge2 + sizeof checksum
-	+ strlen(etag);
-      transportStr = new char[transportSize];
-      sprintf(transportStr, transportFmt,
-	      transportHeader,
-	      challenge2, checksum,
-	      etag);
-      delete[] transportHeader;
-
-      if (subsession.parentSession().isRealNetworksRDT) {
-	// Also, tell the RDT source to use the RTSP TCP socket:
-	RealRDTSource* rdtSource
-	  = (RealRDTSource*)(subsession.readSource());
-	rdtSource->setInputSocket(fInputSocketNum);
-      }
-    }
-#endif
 
     char const *prefix, *separator, *suffix;
     constructSubsessionURL(subsession, prefix, separator, suffix);
-    char* transportFmt;
+    char const* transportFmt;
 
     if (strcmp(subsession.protocolName(), "UDP") == 0) {
       char const* setupFmt = "SETUP %s%s RTSP/1.0\r\n";
@@ -881,7 +776,7 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
 	portTypeStr = ";interleaved";
 	rtpNumber = fTCPStreamIdCount++;
 	rtcpNumber = fTCPStreamIdCount++;
-      } else { // normal RTP streaming      
+      } else { // normal RTP streaming
 	unsigned connectionAddress = subsession.connectionEndpointAddress();
 	Boolean requestMulticastStreaming = IsMulticastAddress(connectionAddress)
 	  || (connectionAddress == 0 && forceMulticastOnUnspecified);
@@ -890,6 +785,7 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
 	rtpNumber = subsession.clientPortNum();
 	if (rtpNumber == 0) {
 	  envir().setResultMsg("Client port number unknown\n");
+	  delete[] authenticatorStr; delete[] sessionStr; delete[] setupStr;
 	  break;
 	}
 	rtcpNumber = rtpNumber + 1;
@@ -903,7 +799,7 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
     }
 
     // (Later implement more, as specified in the RTSP spec, sec D.1 #####)
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "%s"
       "CSeq: %d\r\n"
       "%s"
@@ -927,9 +823,7 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
 	    sessionStr,
 	    authenticatorStr,
 	    fUserAgentHeaderStr);
-    delete[] authenticatorStr;
-    if (sessionStr[0] != '\0') delete[] sessionStr;
-    delete[] setupStr; delete[] transportStr;
+    delete[] authenticatorStr; delete[] sessionStr; delete[] setupStr; delete[] transportStr;
 
     // And then send it:
     if (!sendRequest(cmd, "SETUP")) break;
@@ -944,6 +838,7 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
     // For now, ignore other headers.
     char* lineStart;
     char* sessionId = new char[fResponseBufferSize]; // ensures we have enough space
+    unsigned cLength = 0;
     while (1) {
       lineStart = nextLineStart;
       if (lineStart == NULL) break;
@@ -977,12 +872,24 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
 	subsession.rtcpChannelId = rtcpChannelId;
 	continue;
       }
-    } 
+
+      // Also check for a "Content-Length:" header.  Some weird servers include this
+      // in the RTSP "SETUP" response.
+      if (sscanf(lineStart, "Content-Length: %d", &cLength) == 1) continue;
+    }
     delete[] sessionId;
 
     if (subsession.sessionId == NULL) {
       envir().setResultMsg("\"Session:\" header is missing in the response");
       break;
+    }
+
+    // If we saw a "Content-Length:" header in the response, then discard whatever
+    // included data it refers to:
+    if (cLength > 0) {
+      char* dummyBuf = new char[cLength+1]; // allow for a trailing '\0'
+      getResponse1(dummyBuf, cLength);
+      delete[] dummyBuf;
     }
 
     if (streamUsingTCP) {
@@ -997,8 +904,10 @@ Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
     } else {
       // Normal case.
       // Set the RTP and RTCP sockets' destination address and port
-      // from the information in the SETUP response: 
-      subsession.setDestinations(fServerAddress);
+      // from the information in the SETUP response (if present):
+      netAddressBits destAddress = subsession.connectionEndpointAddress();
+      if (destAddress == 0) destAddress = fServerAddress;
+      subsession.setDestinations(destAddress);
     }
 
     delete[] cmd;
@@ -1015,43 +924,35 @@ static char* createScaleString(float scale, float currentScale) {
     // This is the default value; we don't need a "Scale:" header:
     buf[0] = '\0';
   } else {
-    Locale("POSIX");
+    Locale l("C", LC_NUMERIC);
     sprintf(buf, "Scale: %f\r\n", scale);
   }
 
   return strDup(buf);
 }
-      
-static char* createRangeString(float start, float end) {
+
+static char* createRangeString(double start, double end) {
   char buf[100];
   if (start < 0) {
     // We're resuming from a PAUSE; there's no "Range:" header at all
     buf[0] = '\0';
   } else if (end < 0) {
     // There's no end time:
-    Locale("POSIX");
+    Locale l("C", LC_NUMERIC);
     sprintf(buf, "Range: npt=%.3f-\r\n", start);
   } else {
     // There's both a start and an end time; include them both in the "Range:" hdr
-    Locale("POSIX");
+    Locale l("C", LC_NUMERIC);
     sprintf(buf, "Range: npt=%.3f-%.3f\r\n", start, end);
   }
 
   return strDup(buf);
 }
-      
+
 static char const* NoSessionErr = "No RTSP session is currently in progress\n";
 
 Boolean RTSPClient::playMediaSession(MediaSession& session,
-				     float start, float end, float scale) {
-#ifdef SUPPORT_REAL_RTSP
-  if (session.isRealNetworksRDT) {
-    // This is a RealNetworks stream; set the "Subscribe" parameter before proceeding:
-    char* streamRuleString = RealGetSubscribeRuleString(&session);
-    setMediaSessionParameter(session, "Subscribe", streamRuleString);
-    delete[] streamRuleString;
-  }
-#endif
+				     double start, double end, float scale) {
   char* cmd = NULL;
   do {
     // First, make sure that we have a RTSP session in progress
@@ -1070,7 +971,7 @@ Boolean RTSPClient::playMediaSession(MediaSession& session,
     // And then a "Range:" string:
     char* rangeStr = createRangeString(start, end);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "PLAY %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1080,8 +981,9 @@ Boolean RTSPClient::playMediaSession(MediaSession& session,
       "%s"
       "\r\n";
 
+    char const* sessURL = sessionURL(session);
     unsigned cmdSize = strlen(cmdFmt)
-      + strlen(fBaseURL)
+      + strlen(sessURL)
       + 20 /* max int len */
       + strlen(fLastSessionId)
       + strlen(scaleStr)
@@ -1090,7 +992,7 @@ Boolean RTSPClient::playMediaSession(MediaSession& session,
       + fUserAgentHeaderStrSize;
     cmd = new char[cmdSize];
     sprintf(cmd, cmdFmt,
-	    fBaseURL,
+	    sessURL,
 	    ++fCSeq,
 	    fLastSessionId,
 	    scaleStr,
@@ -1116,7 +1018,23 @@ Boolean RTSPClient::playMediaSession(MediaSession& session,
 
       nextLineStart = getLine(lineStart);
 
-      if (parseScaleHeader(lineStart, session.scale())) break;
+      if (parseScaleHeader(lineStart, session.scale())) continue;
+      if (parseRangeHeader(lineStart, session.playStartTime(), session.playEndTime())) continue;
+
+      u_int16_t seqNum; u_int32_t timestamp;
+      if (parseRTPInfoHeader(lineStart, seqNum, timestamp)) {
+	// This is data for our first subsession.  Fill it in, and do the same for our other subsessions:
+	MediaSubsessionIterator iter(session);
+	MediaSubsession* subsession;
+	while ((subsession = iter.next()) != NULL) {
+	  subsession->rtpInfo.seqNum = seqNum;
+	  subsession->rtpInfo.timestamp = timestamp;
+	  subsession->rtpInfo.infoIsNew = True;
+
+	  if (!parseRTPInfoHeader(lineStart, seqNum, timestamp)) break;
+	}
+	continue;
+      }
     }
 
     if (fTCPStreamIdCount == 0) { // we're not receiving RTP-over-TCP
@@ -1134,7 +1052,7 @@ Boolean RTSPClient::playMediaSession(MediaSession& session,
 }
 
 Boolean RTSPClient::playMediaSubsession(MediaSubsession& subsession,
-					float start, float end, float scale,
+					double start, double end, float scale,
 					Boolean hackForDSS) {
   char* cmd = NULL;
   do {
@@ -1154,7 +1072,7 @@ Boolean RTSPClient::playMediaSubsession(MediaSubsession& subsession,
     // And then a "Range:" string:
     char* rangeStr = createRangeString(start, end);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "PLAY %s%s%s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1210,13 +1128,16 @@ Boolean RTSPClient::playMediaSubsession(MediaSubsession& subsession,
 
       nextLineStart = getLine(lineStart);
 
-      if (parseRTPInfoHeader(lineStart,
-			     subsession.rtpInfo.trackId,
-			     subsession.rtpInfo.seqNum,
-			     subsession.rtpInfo.timestamp)) {
+      if (parseScaleHeader(lineStart, subsession.scale())) continue;
+      if (parseRangeHeader(lineStart, subsession._playStartTime(), subsession._playEndTime())) continue;
+
+      u_int16_t seqNum; u_int32_t timestamp;
+      if (parseRTPInfoHeader(lineStart, seqNum, timestamp)) {
+	subsession.rtpInfo.seqNum = seqNum;
+	subsession.rtpInfo.timestamp = timestamp;
+	subsession.rtpInfo.infoIsNew = True;
 	continue;
       }
-      if (parseScaleHeader(lineStart, subsession.scale())) continue;
     }
 
     delete[] cmd;
@@ -1242,7 +1163,8 @@ Boolean RTSPClient::pauseMediaSession(MediaSession& session) {
     char* authenticatorStr
       = createAuthenticatorString(&fCurrentAuthenticator, "PAUSE", fBaseURL);
 
-    char* const cmdFmt =
+    char const* sessURL = sessionURL(session);
+    char const* const cmdFmt =
       "PAUSE %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1251,14 +1173,14 @@ Boolean RTSPClient::pauseMediaSession(MediaSession& session) {
       "\r\n";
 
     unsigned cmdSize = strlen(cmdFmt)
-      + strlen(fBaseURL)
+      + strlen(sessURL)
       + 20 /* max int len */
       + strlen(fLastSessionId)
       + strlen(authenticatorStr)
       + fUserAgentHeaderStrSize;
     cmd = new char[cmdSize];
     sprintf(cmd, cmdFmt,
-	    fBaseURL,
+	    sessURL,
 	    ++fCSeq,
 	    fLastSessionId,
 	    authenticatorStr,
@@ -1290,21 +1212,21 @@ Boolean RTSPClient::pauseMediaSubsession(MediaSubsession& subsession) {
       envir().setResultMsg(NoSessionErr);
       break;
     }
-    
+
     // Send the PAUSE command:
-    
+
     // First, construct an authenticator string:
     char* authenticatorStr
       = createAuthenticatorString(&fCurrentAuthenticator, "PAUSE", fBaseURL);
-    
-    char* const cmdFmt =
+
+    char const* const cmdFmt =
       "PAUSE %s%s%s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
       "%s"
       "%s"
       "\r\n";
-    
+
     char const *prefix, *separator, *suffix;
     constructSubsessionURL(subsession, prefix, separator, suffix);
     if (fServerIsKasenna) separator = suffix = "";
@@ -1323,7 +1245,7 @@ Boolean RTSPClient::pauseMediaSubsession(MediaSubsession& subsession) {
 	    authenticatorStr,
 	    fUserAgentHeaderStr);
     delete[] authenticatorStr;
-    
+
     if (!sendRequest(cmd, "PAUSE")) break;
 
     if (fTCPStreamIdCount == 0) { // When TCP streaming, don't look for a response
@@ -1332,11 +1254,11 @@ Boolean RTSPClient::pauseMediaSubsession(MediaSubsession& subsession) {
       char* firstLine; char* nextLineStart;
       if (!getResponse("PAUSE", bytesRead, responseCode, firstLine, nextLineStart)) break;
     }
-      
+
     delete[] cmd;
     return True;
   } while (0);
-  
+
   delete[] cmd;
   return False;
 }
@@ -1357,7 +1279,7 @@ Boolean RTSPClient::recordMediaSubsession(MediaSubsession& subsession) {
       = createAuthenticatorString(&fCurrentAuthenticator,
 				  "RECORD", fBaseURL);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "RECORD %s%s%s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1417,22 +1339,24 @@ Boolean RTSPClient::setMediaSessionParameter(MediaSession& /*session*/,
       = createAuthenticatorString(&fCurrentAuthenticator,
 				  "SET_PARAMETER", fBaseURL);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "SET_PARAMETER %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
       "%s"
       "%s"
-      "%s: %s\r\n"
-      "\r\n";
+      "Content-length: %d\r\n\r\n"
+      "%s: %s\r\n";
 
+    unsigned parameterNameLen = strlen(parameterName);
+    unsigned parameterValueLen = strlen(parameterValue);
     unsigned cmdSize = strlen(cmdFmt)
       + strlen(fBaseURL)
       + 20 /* max int len */
       + strlen(fLastSessionId)
       + strlen(authenticatorStr)
       + fUserAgentHeaderStrSize
-      + strlen(parameterName) + strlen(parameterValue);
+      + parameterNameLen + parameterValueLen;
     cmd = new char[cmdSize];
     sprintf(cmd, cmdFmt,
 	    fBaseURL,
@@ -1440,6 +1364,7 @@ Boolean RTSPClient::setMediaSessionParameter(MediaSession& /*session*/,
 	    fLastSessionId,
 	    authenticatorStr,
 	    fUserAgentHeaderStr,
+	    parameterNameLen + parameterValueLen + 2, // the "+ 2" is for the \r\n after the parameter "name: value"
 	    parameterName, parameterValue);
     delete[] authenticatorStr;
 
@@ -1478,7 +1403,7 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
 				  "GET_PARAMETER", fBaseURL);
 
     if (haveParameterName) {
-      char* const cmdFmt =
+      char const* const cmdFmt =
 	"GET_PARAMETER %s RTSP/1.0\r\n"
 	"CSeq: %d\r\n"
 	"Session: %s\r\n"
@@ -1486,16 +1411,16 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
 	"%s"
 	"Content-type: text/parameters\r\n"
 	"Content-length: %d\r\n\r\n"
-	"%s\r\n"
-	"\r\n";
-      
+	"%s\r\n";
+
+      unsigned parameterNameLen = strlen(parameterName);
       unsigned cmdSize = strlen(cmdFmt)
 	+ strlen(fBaseURL)
 	+ 20 /* max int len */
 	+ strlen(fLastSessionId)
 	+ strlen(authenticatorStr)
 	+ fUserAgentHeaderStrSize
-	+ strlen(parameterName);
+	+ parameterNameLen;
       cmd = new char[cmdSize];
       sprintf(cmd, cmdFmt,
 	      fBaseURL,
@@ -1503,17 +1428,17 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
 	      fLastSessionId,
 	      authenticatorStr,
 	      fUserAgentHeaderStr,
-	      strlen(parameterName)+2,
+	      parameterNameLen + 2, // the "+ 2" is for the \r\n after the parameter name
 	      parameterName);
     } else {
-      char* const cmdFmt =
+      char const* const cmdFmt =
 	"GET_PARAMETER %s RTSP/1.0\r\n"
 	"CSeq: %d\r\n"
 	"Session: %s\r\n"
 	"%s"
 	"%s"
 	"\r\n";
-      
+
       unsigned cmdSize = strlen(cmdFmt)
 	+ strlen(fBaseURL)
 	+ 20 /* max int len */
@@ -1536,7 +1461,7 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
     // This section was copied/modified from the RTSPClient::describeURL func
     unsigned bytesRead; unsigned responseCode;
     char* firstLine; char* nextLineStart;
-    if (!getResponse("GET_PARAMETER", bytesRead, responseCode, firstLine, 
+    if (!getResponse("GET_PARAMETER", bytesRead, responseCode, firstLine,
             nextLineStart, False /*don't check for response code 200*/)) break;
 
     // Inspect the first line to check whether it's a result code that
@@ -1566,12 +1491,12 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
 	  break;
 	}
       }
-    } 
+    }
     delete[] serverType;
 
     // We're now at the end of the response header lines
     if (lineStart == NULL) {
-      envir().setResultMsg("no content following header lines: ", 
+      envir().setResultMsg("no content following header lines: ",
                             fResponseBuffer);
       break;
     }
@@ -1608,7 +1533,7 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
 	  char* ptr = &firstLine[bytesRead];
 	  int bytesRead2 = readSocket(envir(), fInputSocketNum, (unsigned char*)ptr,
 				      numExtraBytesNeeded, fromAddress);
-	  if (bytesRead2 < 0) break;
+	  if (bytesRead2 <= 0) break;
 	  ptr[bytesRead2] = '\0';
 	  if (fVerbosityLevel >= 1) {
 	    envir() << "Read " << bytesRead2 << " extra bytes: "
@@ -1628,7 +1553,7 @@ Boolean RTSPClient::getMediaSessionParameter(MediaSession& /*session*/,
     delete[] cmd;
     return True;
   } while (0);
-  
+
   delete[] cmd;
   return False;
 }
@@ -1649,7 +1574,8 @@ Boolean RTSPClient::teardownMediaSession(MediaSession& session) {
       = createAuthenticatorString(&fCurrentAuthenticator,
 				  "TEARDOWN", fBaseURL);
 
-    char* const cmdFmt =
+    char const* sessURL = sessionURL(session);
+    char const* const cmdFmt =
       "TEARDOWN %s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1658,14 +1584,14 @@ Boolean RTSPClient::teardownMediaSession(MediaSession& session) {
       "\r\n";
 
     unsigned cmdSize = strlen(cmdFmt)
-      + strlen(fBaseURL)
+      + strlen(sessURL)
       + 20 /* max int len */
       + strlen(fLastSessionId)
       + strlen(authenticatorStr)
       + fUserAgentHeaderStrSize;
     cmd = new char[cmdSize];
     sprintf(cmd, cmdFmt,
-	    fBaseURL,
+	    sessURL,
 	    ++fCSeq,
 	    fLastSessionId,
 	    authenticatorStr,
@@ -1678,8 +1604,8 @@ Boolean RTSPClient::teardownMediaSession(MediaSession& session) {
       // Get the response from the server:
       unsigned bytesRead; unsigned responseCode;
       char* firstLine; char* nextLineStart;
-      if (!getResponse("TEARDOWN", bytesRead, responseCode, firstLine, nextLineStart)) break;
-      
+      getResponse("TEARDOWN", bytesRead, responseCode, firstLine, nextLineStart); // ignore the response; from our POV, we're done
+
       // Run through each subsession, deleting its "sessionId":
       MediaSubsessionIterator iter(session);
       MediaSubsession* subsession;
@@ -1691,7 +1617,7 @@ Boolean RTSPClient::teardownMediaSession(MediaSession& session) {
       delete[] fLastSessionId; fLastSessionId = NULL;
       // we're done with this session
     }
-      
+
     delete[] cmd;
     return True;
   } while (0);
@@ -1716,7 +1642,7 @@ Boolean RTSPClient::teardownMediaSubsession(MediaSubsession& subsession) {
       = createAuthenticatorString(&fCurrentAuthenticator,
 				  "TEARDOWN", fBaseURL);
 
-    char* const cmdFmt =
+    char const* const cmdFmt =
       "TEARDOWN %s%s%s RTSP/1.0\r\n"
       "CSeq: %d\r\n"
       "Session: %s\r\n"
@@ -1748,9 +1674,9 @@ Boolean RTSPClient::teardownMediaSubsession(MediaSubsession& subsession) {
       // Get the response from the server:
       unsigned bytesRead; unsigned responseCode;
       char* firstLine; char* nextLineStart;
-      if (!getResponse("TEARDOWN", bytesRead, responseCode, firstLine, nextLineStart)) break;
+      getResponse("TEARDOWN", bytesRead, responseCode, firstLine, nextLineStart); // ignore the response; from our POV, we're done
     }
-      
+
     delete[] (char*)subsession.sessionId;
     subsession.sessionId = NULL;
     // we're done with this session
@@ -1764,7 +1690,7 @@ Boolean RTSPClient::teardownMediaSubsession(MediaSubsession& subsession) {
 }
 
 Boolean RTSPClient
-::openConnectionFromURL(char const* url, Authenticator* authenticator) {
+::openConnectionFromURL(char const* url, Authenticator* authenticator, int timeout) {
   do {
     // Set this as our base URL:
     delete[] fBaseURL; fBaseURL = strDup(url); if (fBaseURL == NULL) break;
@@ -1777,28 +1703,48 @@ Boolean RTSPClient
     if (!parseRTSPURL(envir(), url, destAddress, urlPortNum, &urlSuffix)) break;
     portNumBits destPortNum
       = fTunnelOverHTTPPortNum == 0 ? urlPortNum : fTunnelOverHTTPPortNum;
-    
+
     if (fInputSocketNum < 0) {
       // We don't yet have a TCP socket.  Set one up (blocking) now:
       fInputSocketNum = fOutputSocketNum
 	= setupStreamSocket(envir(), 0, False /* =>blocking */);
       if (fInputSocketNum < 0) break;
-    
+      
       // Connect to the remote endpoint:
       fServerAddress = *(unsigned*)(destAddress.data());
       MAKE_SOCKADDR_IN(remoteName, fServerAddress, htons(destPortNum));
-      if (connect(fInputSocketNum, (struct sockaddr*)&remoteName, sizeof remoteName)
-	  != 0) {
-	envir().setResultErrMsg("connect() failed: ");
-	break;
+      fd_set set;
+      FD_ZERO(&set);
+      timeval tvout = {0,0};
+      
+      // If we were supplied with a timeout, make our socket temporarily non-blocking
+      if (timeout > 0) {
+	FD_SET((unsigned)fInputSocketNum, &set);
+	tvout.tv_sec = timeout;
+	tvout.tv_usec = 0;
+	makeSocketNonBlocking(fInputSocketNum);
+      }
+      if (connect(fInputSocketNum, (struct sockaddr*) &remoteName, sizeof remoteName) != 0) {
+	if (envir().getErrno() != EINPROGRESS && envir().getErrno() != EWOULDBLOCK) {
+	  envir().setResultErrMsg("connect() failed: ");
+	  break;
+	}
+	if (timeout > 0 && (select(fInputSocketNum + 1, NULL, &set, NULL, &tvout) <= 0)) {
+	  envir().setResultErrMsg("select/connect() failed: ");
+	  break;
+	}
+      }
+      // If we set our socket to non-blocking, put it back in blocking mode now.
+      if (timeout > 0) {
+	makeSocketBlocking(fInputSocketNum);
       }
       
       if (fTunnelOverHTTPPortNum != 0 && !setupHTTPTunneling(urlSuffix, authenticator)) break;
     }
-
-    return True; 
+    
+    return True;
   } while (0);
-
+  
   fDescribeStatusCode = 1;
   resetTCPSockets();
   return False;
@@ -1932,7 +1878,7 @@ RTSPClient::createAuthenticatorString(Authenticator const* authenticator,
     // We've been provided a filled-in authenticator, so use it:
     char* authenticatorStr;
     if (authenticator->nonce() != NULL) { // Digest authentication
-      char* const authFmt =
+      char const* const authFmt =
 	"Authorization: Digest username=\"%s\", realm=\"%s\", "
 	"nonce=\"%s\", uri=\"%s\", response=\"%s\"\r\n";
       char const* response = authenticator->computeDigestResponse(cmd, url);
@@ -1945,14 +1891,14 @@ RTSPClient::createAuthenticatorString(Authenticator const* authenticator,
 	      authenticator->nonce(), url, response);
       authenticator->reclaimDigestResponse(response);
     } else { // Basic authentication
-      char* const authFmt = "Authorization: Basic %s\r\n";
-      char* usernamePassword
-	= new char[strlen(authenticator->username())
-		  + strlen(authenticator->password()) + 2];
-      sprintf(usernamePassword, "%s:%s",
-	      authenticator->username(), authenticator->password());
-      char* response = base64Encode(usernamePassword);
-      unsigned authBufSize = strlen(authFmt) + strlen(response);
+      char const* const authFmt = "Authorization: Basic %s\r\n";
+
+      unsigned usernamePasswordLength = strlen(authenticator->username()) + 1 + strlen(authenticator->password());
+      char* usernamePassword = new char[usernamePasswordLength+1];
+      sprintf(usernamePassword, "%s:%s", authenticator->username(), authenticator->password());
+
+      char* response = base64Encode(usernamePassword, usernamePasswordLength);
+      unsigned const authBufSize = strlen(authFmt) + strlen(response) + 1;
       authenticatorStr = new char[authBufSize];
       sprintf(authenticatorStr, authFmt, response);
       delete[] response; delete[] usernamePassword;
@@ -1994,7 +1940,7 @@ void RTSPClient::checkForAuthenticationFailure(unsigned responseCode,
       }
       delete[] realm; delete[] nonce;
       if (foundAuthenticateHeader) break;
-    } 
+    }
   }
 }
 
@@ -2006,7 +1952,7 @@ Boolean RTSPClient::sendRequest(char const* requestString, char const* tag,
 
   char* newRequestString = NULL;
   if (fTunnelOverHTTPPortNum != 0 && base64EncodeIfOverHTTP) {
-    requestString = newRequestString = base64Encode(requestString);
+    requestString = newRequestString = base64Encode(requestString, strlen(requestString));
     if (fVerbosityLevel >= 1) {
       envir() << "\tThe request was base-64 encoded to: " << requestString << "\n\n";
     }
@@ -2047,7 +1993,7 @@ Boolean RTSPClient::getResponse(char const* tag,
     nextLineStart = getLine(firstLine);
     if (!parseResponseCode(firstLine, responseCode)) break;
 
-    
+
     if (responseCode != 200 && checkFor200Response) {
       envir().setResultMsg(tag, ": cannot handle response: ", firstLine);
       break;
@@ -2063,7 +2009,7 @@ Boolean RTSPClient::getResponse(char const* tag,
 unsigned RTSPClient::getResponse1(char*& responseBuffer,
 				  unsigned responseBufferSize) {
   struct sockaddr_in fromAddress;
-  
+
   if (responseBufferSize == 0) return 0; // just in case...
   responseBuffer[0] = '\0'; // ditto
 
@@ -2073,7 +2019,9 @@ unsigned RTSPClient::getResponse1(char*& responseBuffer,
   Boolean success = False;
   while (1) {
     unsigned char firstByte;
-    if (readSocket(envir(), fInputSocketNum, &firstByte, 1, fromAddress)
+    struct timeval timeout;
+    timeout.tv_sec = 30; timeout.tv_usec = 0;
+    if (readSocket(envir(), fInputSocketNum, &firstByte, 1, fromAddress, &timeout)
 	!= 1) break;
     if (firstByte != '$') {
       // Normal case: This is the start of a regular response; use it:
@@ -2100,7 +2048,7 @@ unsigned RTSPClient::getResponse1(char*& responseBuffer,
       if (tmpBuffer == NULL) break;
       unsigned bytesRead = 0;
       unsigned bytesToRead = size;
-      unsigned curBytesRead;
+      int curBytesRead;
       while ((curBytesRead = readSocket(envir(), fInputSocketNum,
 					&tmpBuffer[bytesRead], bytesToRead,
 					fromAddress)) > 0) {
@@ -2115,7 +2063,7 @@ unsigned RTSPClient::getResponse1(char*& responseBuffer,
     }
   }
   if (!success) return 0;
-    
+
   // Keep reading data from the socket until we see "\r\n\r\n" (except
   // at the start), or until we fill up our buffer.
   // Don't read any more than this.
@@ -2123,23 +2071,24 @@ unsigned RTSPClient::getResponse1(char*& responseBuffer,
   Boolean haveSeenNonCRLF = False;
   int bytesRead = 1; // because we've already read the first byte
   while (bytesRead < (int)responseBufferSize) {
-    unsigned bytesReadNow
+    int bytesReadNow
       = readSocket(envir(), fInputSocketNum,
 		   (unsigned char*)(responseBuffer+bytesRead),
 		   1, fromAddress);
-    if (bytesReadNow == 0) {
+    if (bytesReadNow <= 0) {
       envir().setResultMsg("RTSP response was truncated");
       break;
     }
     bytesRead += bytesReadNow;
-    
-    // Check whether we have "\r\n\r\n":
+
+    // Check whether we have "\r\n\r\n" (or "\r\r" or "\n\n"):
     char* lastToCheck = responseBuffer+bytesRead-4;
     if (lastToCheck < responseBuffer) continue;
     for (; p <= lastToCheck; ++p) {
       if (haveSeenNonCRLF) {
-	if (*p == '\r' && *(p+1) == '\n' &&
-	    *(p+2) == '\r' && *(p+3) == '\n') {
+	if ((*p == '\r' && *(p+1) == '\n' && *(p+2) == '\r' && *(p+3) == '\n')
+	    || (*(p+2) == '\r' && *(p+3) == '\r')
+	    || (*(p+2) == '\n' && *(p+3) == '\n')) {
 	  responseBuffer[bytesRead] = '\0';
 
 	  // Before returning, trim any \r or \n from the start:
@@ -2156,12 +2105,12 @@ unsigned RTSPClient::getResponse1(char*& responseBuffer,
       }
     }
   }
-  
+
   envir().setResultMsg("We received a response not ending with <CR><LF><CR><LF>");
   return 0;
 }
 
-Boolean RTSPClient::parseResponseCode(char const* line, 
+Boolean RTSPClient::parseResponseCode(char const* line,
 				      unsigned& responseCode) {
   if (sscanf(line, "%*s%u", &responseCode) != 1) {
     envir().setResultMsg("no response code in line: \"", line, "\"");
@@ -2171,7 +2120,7 @@ Boolean RTSPClient::parseResponseCode(char const* line,
   return True;
 }
 
-Boolean RTSPClient::parseTransportResponse(char const* line, 
+Boolean RTSPClient::parseTransportResponse(char const* line,
 					   char*& serverAddressStr,
 					   portNumBits& serverPortNum,
 					   unsigned char& rtpChannelId,
@@ -2243,25 +2192,29 @@ Boolean RTSPClient::parseTransportResponse(char const* line,
   return False;
 }
 
-Boolean RTSPClient::parseRTPInfoHeader(char const* line,
-				       unsigned& trackId,
-				       u_int16_t& seqNum,
-				       u_int32_t& timestamp) {
-  if (_strncasecmp(line, "RTP-Info: ", 10) != 0) return False;
-  line += 10;
-  char const* fields = line;
-  char* field = strDupSize(fields);
-  
-  while (sscanf(fields, "%[^;]", field) == 1) {
-    if (sscanf(field, "url=trackID=%u", &trackId) == 1 ||
-	sscanf(field, "url=trackid=%u", &trackId) == 1 ||
-	sscanf(field, "seq=%hu", &seqNum) == 1 ||
+Boolean RTSPClient::parseRTPInfoHeader(char*& line, u_int16_t& seqNum, u_int32_t& timestamp) {
+  // At this point in the parsing, "line" should begin with either "RTP-Info: " (for the start of the header),
+  // or ",", indicating the RTP-Info parameter list for the 2nd-through-nth subsessions:
+  if (_strncasecmp(line, "RTP-Info: ", 10) == 0) {
+    line += 10;
+  } else if (line[0] == ',') {
+    ++line;
+  } else {
+    return False;
+  }
+
+  // "line" now consists of a ';'-separated list of parameters, ending with ',' or '\0'.
+  char* field = strDupSize(line);
+
+  while (sscanf(line, "%[^;,]", field) == 1) {
+    if (sscanf(field, "seq=%hu", &seqNum) == 1 ||
 	sscanf(field, "rtptime=%u", &timestamp) == 1) {
     }
-    
-    fields += strlen(field);
-    if (fields[0] == '\0') break;
-    ++fields; // skip over the ';'
+
+    line += strlen(field);
+    if (line[0] == '\0' || line[0] == ',') break;
+    // ASSERT: line[0] == ';'
+    ++line; // skip over the ';'
   }
 
   delete[] field;
@@ -2272,14 +2225,14 @@ Boolean RTSPClient::parseScaleHeader(char const* line, float& scale) {
   if (_strncasecmp(line, "Scale: ", 7) != 0) return False;
   line += 7;
 
-  Locale("POSIX");
+  Locale l("C", LC_NUMERIC);
   return sscanf(line, "%f", &scale) == 1;
 }
 
-Boolean RTSPClient::parseGetParameterHeader(char const* line, 
+Boolean RTSPClient::parseGetParameterHeader(char const* line,
                                             const char* param,
                                             char*& value) {
-  if ((param != NULL && param[0] != '\0') && 
+  if ((param != NULL && param[0] != '\0') &&
       (line != NULL && line[0] != '\0')) {
     int param_len = strlen(param);
     int line_len = strlen(line);
@@ -2290,7 +2243,7 @@ Boolean RTSPClient::parseGetParameterHeader(char const* line,
       }
       return False;
     }
-    
+
     // Strip \r\n from the end if it's there.
     if (line[line_len-2] == '\r' && line[line_len-1] == '\n') {
       line_len -= 2;
@@ -2306,7 +2259,7 @@ Boolean RTSPClient::parseGetParameterHeader(char const* line,
         param_len += 2;
       }
     }
-    
+
     // Get the string we want out of the line:
     value = strDup(line+param_len);
     return True;
@@ -2316,6 +2269,8 @@ Boolean RTSPClient::parseGetParameterHeader(char const* line,
 
 Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
 				       Authenticator* authenticator) {
+  // Set up RTSP-over-HTTP tunneling, as described in
+  //     http://developer.apple.com/documentation/QuickTime/QTSS/Concepts/chapter_2_section_14.html
   if (fVerbosityLevel >= 1) {
     envir() << "Requesting RTSP-over-HTTP tunneling (on port "
 	    << fTunnelOverHTTPPortNum << ")\n\n";
@@ -2336,13 +2291,13 @@ Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
     our_MD5Data((unsigned char*)(&seedData), sizeof seedData, sessionCookie);
     // DSS seems to require that the 'session cookie' string be 22 bytes long:
     sessionCookie[23] = '\0';
-    
+
     // Construct an authenticator string:
     char* authenticatorStr
       = createAuthenticatorString(authenticator, "GET", urlSuffix);
 
     // Begin by sending a HTTP "GET", to set up the server->client link:
-    char* const getCmdFmt =
+    char const* const getCmdFmt =
       "GET %s HTTP/1.0\r\n"
       "%s"
       "%s"
@@ -2364,7 +2319,7 @@ Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
 	    sessionCookie);
     delete[] authenticatorStr;
     if (!sendRequest(cmd, "HTTP GET", False/*don't base64-encode*/)) break;
-    
+
     // Get the response from the server:
     unsigned bytesRead; unsigned responseCode;
     char* firstLine; char* nextLineStart;
@@ -2381,7 +2336,7 @@ Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
     // this socket.
     fOutputSocketNum = setupStreamSocket(envir(), 0, False /* =>blocking */);
     if (fOutputSocketNum < 0) break;
-    
+
     // Connect to the remote endpoint:
     MAKE_SOCKADDR_IN(remoteName, fServerAddress, htons(fTunnelOverHTTPPortNum));
     if (connect(fOutputSocketNum,
@@ -2392,7 +2347,7 @@ Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
 
     // Then, send a HTTP "POST", to set up the client->server link:
     authenticatorStr = createAuthenticatorString(authenticator, "POST", urlSuffix);
-    char* const postCmdFmt =
+    char const* const postCmdFmt =
       "POST %s HTTP/1.0\r\n"
       "%s"
       "%s"
@@ -2416,7 +2371,7 @@ Boolean RTSPClient::setupHTTPTunneling(char const* urlSuffix,
 	    sessionCookie);
     delete[] authenticatorStr;
     if (!sendRequest(cmd, "HTTP POST", False/*don't base64-encode*/)) break;
-    
+
     // Note that there's no response to the "POST".
 
     delete[] cmd;
@@ -2438,7 +2393,8 @@ void RTSPClient::incomingRequestHandler1() {
   char* readBuf = fResponseBuffer;
   bytesRead = getResponse1(readBuf, fResponseBufferSize);
   if (bytesRead == 0) {
-    envir().setResultErrMsg("Failed to read response: ");
+    envir().setResultMsg("Failed to read response: Connection was closed by the remote host.");
+    envir().taskScheduler().turnOffBackgroundReadHandling(fInputSocketNum); // because the connection died
     return;
   }
   // Parse the request string into command name and 'CSeq',

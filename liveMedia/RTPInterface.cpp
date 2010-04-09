@@ -11,10 +11,10 @@ more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
-59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 // "liveMedia"
-// Copyright (c) 1996-2005 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
 // An abstraction of a network interface used for RTP (or RTCP).
 // (This allows the RTP-over-TCP hack (RFC 2326, section 10.12) to
 // be implemented transparently.)
@@ -56,6 +56,11 @@ public:
   RTPInterface* lookupRTPInterface(unsigned char streamChannelId);
   void deregisterRTPInterface(unsigned char streamChannelId);
 
+  void setServerRequestAlternativeByteHandler(ServerRequestAlternativeByteHandler* handler, void* clientData) {
+    fServerRequestAlternativeByteHandler = handler;
+    fServerRequestAlternativeByteHandlerClientData = clientData;
+  }
+
 private:
   static void tcpReadHandler(SocketDescriptor*, int mask);
 
@@ -63,12 +68,19 @@ private:
   UsageEnvironment& fEnv;
   int fOurSocketNum;
   HashTable* fSubChannelHashTable;
+  ServerRequestAlternativeByteHandler* fServerRequestAlternativeByteHandler;
+  void* fServerRequestAlternativeByteHandlerClientData;
 };
 
-static SocketDescriptor* lookupSocketDescriptor(UsageEnvironment& env,
-						int sockNum) {
+static SocketDescriptor* lookupSocketDescriptor(UsageEnvironment& env, int sockNum, Boolean createIfNotFound = True) {
   char const* key = (char const*)(long)sockNum;
-  return (SocketDescriptor*)(socketHashTable(env)->Lookup(key));
+  SocketDescriptor* socketDescriptor = (SocketDescriptor*)(socketHashTable(env)->Lookup(key));
+  if (socketDescriptor == NULL && createIfNotFound) {
+    socketDescriptor = new SocketDescriptor(env, sockNum);
+    socketHashTable(env)->Add((char const*)(long)(sockNum), socketDescriptor);
+  }
+
+  return socketDescriptor;
 }
 
 static void removeSocketDescription(UsageEnvironment& env, int sockNum) {
@@ -92,15 +104,19 @@ RTPInterface::RTPInterface(Medium* owner, Groupsock* gs)
   : fOwner(owner), fGS(gs),
     fTCPStreams(NULL),
     fNextTCPReadSize(0), fNextTCPReadStreamSocketNum(-1),
-    fReadHandlerProc(NULL),
+    fNextTCPReadStreamChannelId(0xFF), fReadHandlerProc(NULL),
     fAuxReadHandlerFunc(NULL), fAuxReadHandlerClientData(NULL) {
+  // Make the socket non-blocking, even though it will be read from only asynchronously, when packets arrive.
+  // The reason for this is that, in some OSs, reads on a blocking socket can (allegedly) sometimes block,
+  // even if the socket was previously reported (e.g., by "select()") as having data available.
+  // (This can supposedly happen if the UDP checksum fails, for example.)
+  makeSocketNonBlocking(fGS->socketNum());
+  increaseSendBufferTo(envir(), fGS->socketNum(), 50*1024);
 }
 
 RTPInterface::~RTPInterface() {
   delete fTCPStreams;
 }
-
-Boolean RTPOverTCP_OK = True; // HACK: For detecting TCP socket failure externally #####
 
 void RTPInterface::setStreamSocket(int sockNum,
 				   unsigned char streamChannelId) {
@@ -111,7 +127,6 @@ void RTPInterface::setStreamSocket(int sockNum,
 void RTPInterface::addStreamSocket(int sockNum,
 				   unsigned char streamChannelId) {
   if (sockNum < 0) return;
-  else RTPOverTCP_OK = True; //##### HACK
 
   for (tcpStreamRecord* streams = fTCPStreams; streams != NULL;
        streams = streams->fNext) {
@@ -124,13 +139,24 @@ void RTPInterface::addStreamSocket(int sockNum,
   fTCPStreams = new tcpStreamRecord(sockNum, streamChannelId, fTCPStreams);
 }
 
+static void deregisterSocket(UsageEnvironment& env, int sockNum, unsigned char streamChannelId) {
+  SocketDescriptor* socketDescriptor = lookupSocketDescriptor(env, sockNum, False);
+  if (socketDescriptor != NULL) {
+    socketDescriptor->deregisterRTPInterface(streamChannelId);
+        // Note: This may delete "socketDescriptor",
+        // if no more interfaces are using this socket
+  }
+}
+
 void RTPInterface::removeStreamSocket(int sockNum,
 				      unsigned char streamChannelId) {
   for (tcpStreamRecord** streamsPtr = &fTCPStreams; *streamsPtr != NULL;
        streamsPtr = &((*streamsPtr)->fNext)) {
     if ((*streamsPtr)->fStreamSocketNum == sockNum
 	&& (*streamsPtr)->fStreamChannelId == streamChannelId) {
-      // Remove the record pointed to by *streamsPtr :
+      deregisterSocket(envir(), sockNum, streamChannelId);
+
+      // Then remove the record pointed to by *streamsPtr :
       tcpStreamRecord* next = (*streamsPtr)->fNext;
       (*streamsPtr)->fNext = NULL;
       delete (*streamsPtr);
@@ -140,11 +166,22 @@ void RTPInterface::removeStreamSocket(int sockNum,
   }
 }
 
+void RTPInterface::setServerRequestAlternativeByteHandler(ServerRequestAlternativeByteHandler* handler, void* clientData) {
+  for (tcpStreamRecord* streams = fTCPStreams; streams != NULL;
+       streams = streams->fNext) {
+    // Get (or create, if necessary) a socket descriptor for "streams->fStreamSocketNum":
+    SocketDescriptor* socketDescriptor = lookupSocketDescriptor(envir(), streams->fStreamSocketNum);
+
+    socketDescriptor->setServerRequestAlternativeByteHandler(handler, clientData);
+  }
+}
+
+
 void RTPInterface::sendPacket(unsigned char* packet, unsigned packetSize) {
   // Normal case: Send as a UDP packet:
   fGS->output(envir(), fGS->ttl(), packet, packetSize);
 
-  // Also, send over each of our TCP socket:
+  // Also, send over each of our TCP sockets:
   for (tcpStreamRecord* streams = fTCPStreams; streams != NULL;
        streams = streams->fNext) {
     sendRTPOverTCP(packet, packetSize,
@@ -163,14 +200,7 @@ void RTPInterface
   for (tcpStreamRecord* streams = fTCPStreams; streams != NULL;
        streams = streams->fNext) {
     // Get a socket descriptor for "streams->fStreamSocketNum":
-    SocketDescriptor* socketDescriptor
-      = lookupSocketDescriptor(envir(), streams->fStreamSocketNum);
-    if (socketDescriptor == NULL) {
-      socketDescriptor
-	= new SocketDescriptor(envir(), streams->fStreamSocketNum);
-      socketHashTable(envir())->Add((char const*)(long)(streams->fStreamSocketNum),
-				    socketDescriptor);
-    }
+    SocketDescriptor* socketDescriptor = lookupSocketDescriptor(envir(), streams->fStreamSocketNum);
 
     // Tell it about our subChannel:
     socketDescriptor->registerRTPInterface(streams->fStreamChannelId, this);
@@ -189,9 +219,9 @@ Boolean RTPInterface::handleRead(unsigned char* buffer,
     // Read from the TCP connection:
     bytesRead = 0;
     unsigned totBytesToRead = fNextTCPReadSize;
-    if (totBytesToRead > bufferMaxSize) totBytesToRead = bufferMaxSize; 
+    if (totBytesToRead > bufferMaxSize) totBytesToRead = bufferMaxSize;
     unsigned curBytesToRead = totBytesToRead;
-    unsigned curBytesRead;
+    int curBytesRead;
     while ((curBytesRead = readSocket(envir(), fNextTCPReadStreamSocketNum,
 				      &buffer[bytesRead], curBytesToRead,
 				      fromAddress)) > 0) {
@@ -202,7 +232,6 @@ Boolean RTPInterface::handleRead(unsigned char* buffer,
     if (curBytesRead <= 0) {
       bytesRead = 0;
       readSuccess = False;
-      RTPOverTCP_OK = False; // HACK #####
     } else {
       readSuccess = True;
     }
@@ -223,13 +252,7 @@ void RTPInterface::stopNetworkReading() {
   // Also turn off read handling on each of our TCP connections:
   for (tcpStreamRecord* streams = fTCPStreams; streams != NULL;
        streams = streams->fNext) {
-    SocketDescriptor* socketDescriptor
-      = lookupSocketDescriptor(envir(), streams->fStreamSocketNum);
-    if (socketDescriptor != NULL) {
-      socketDescriptor->deregisterRTPInterface(streams->fStreamChannelId);
-        // Note: This may delete "socketDescriptor",
-        // if no more interfaces are using this socket
-    }
+    deregisterSocket(envir(), streams->fStreamSocketNum, streams->fStreamChannelId);
   }
 }
 
@@ -263,15 +286,15 @@ void sendRTPOverTCP(unsigned char* packet, unsigned packetSize,
     return;
   } while (0);
 
-  RTPOverTCP_OK = False; // HACK #####
 #ifdef DEBUG
   fprintf(stderr, "sendRTPOverTCP: failed!\n"); fflush(stderr);
 #endif
 }
 
 SocketDescriptor::SocketDescriptor(UsageEnvironment& env, int socketNum)
-  : fEnv(env), fOurSocketNum(socketNum),
-    fSubChannelHashTable(HashTable::create(ONE_WORD_HASH_KEYS)) {
+  :fEnv(env), fOurSocketNum(socketNum),
+    fSubChannelHashTable(HashTable::create(ONE_WORD_HASH_KEYS)),
+   fServerRequestAlternativeByteHandler(NULL), fServerRequestAlternativeByteHandlerClientData(NULL) {
 }
 
 SocketDescriptor::~SocketDescriptor() {
@@ -311,32 +334,35 @@ void SocketDescriptor
   }
 }
 
-void SocketDescriptor::tcpReadHandler(SocketDescriptor* socketDescriptor,
-				      int mask) {
+void SocketDescriptor::tcpReadHandler(SocketDescriptor* socketDescriptor, int mask) {
   do {
     UsageEnvironment& env = socketDescriptor->fEnv; // abbrev
     int socketNum = socketDescriptor->fOurSocketNum;
 
-    // Begin by reading and discarding any characters that aren't '$'.
-    // Any such characters are probably regular RTSP responses or
-    // commands from the server.  At present, we can't do anything with
-    // these, because we have taken complete control of reading this socket.
-    // (Later, fix) #####
+    // Begin by reading any characters that aren't '$'.  Any such characters are regular RTSP commands or responses,
+    // which need to be handled separately.
     unsigned char c;
     struct sockaddr_in fromAddress;
-    do {
-      if (readSocket(env, socketNum, &c, 1, fromAddress) != 1) { // error reading TCP socket
-	env.taskScheduler().turnOffBackgroundReadHandling(socketNum); // stops further calls to us
+    struct timeval timeout; timeout.tv_sec = 0; timeout.tv_usec = 0;
+    while (1) {
+      int result = readSocket(env, socketNum, &c, 1, fromAddress, &timeout);
+      if (result != 1) { // error reading TCP socket
+	if (result < 0) {
+	  env.taskScheduler().turnOffBackgroundReadHandling(socketNum); // stops further calls to us
+	}
 	return;
       }
-    } while (c != '$');
+
+      if (c == '$') break;
+      if (socketDescriptor->fServerRequestAlternativeByteHandler != NULL) {
+	(*socketDescriptor->fServerRequestAlternativeByteHandler)(socketDescriptor->fServerRequestAlternativeByteHandlerClientData, c);
+      }
+    }
 
     // The next byte is the stream channel id:
     unsigned char streamChannelId;
-    if (readSocket(env, socketNum, &streamChannelId, 1, fromAddress)
-	!= 1) break;
-    RTPInterface* rtpInterface
-      = socketDescriptor->lookupRTPInterface(streamChannelId);
+    if (readSocket(env, socketNum, &streamChannelId, 1, fromAddress) != 1) break;
+    RTPInterface* rtpInterface = socketDescriptor->lookupRTPInterface(streamChannelId);
     if (rtpInterface == NULL) break; // we're not interested in this channel
 
     // The next two bytes are the RTP or RTCP packet size (in network order)
@@ -345,6 +371,7 @@ void SocketDescriptor::tcpReadHandler(SocketDescriptor* socketDescriptor,
 			fromAddress) != 2) break;
     rtpInterface->fNextTCPReadSize = ntohs(size);
     rtpInterface->fNextTCPReadStreamSocketNum = socketNum;
+    rtpInterface->fNextTCPReadStreamChannelId = streamChannelId;
 #ifdef DEBUG
     fprintf(stderr, "SocketDescriptor::tcpReadHandler() reading %d bytes on channel %d\n", rtpInterface->fNextTCPReadSize, streamChannelId);
 #endif
@@ -371,4 +398,4 @@ tcpStreamRecord
 tcpStreamRecord::~tcpStreamRecord() {
   delete fNext;
 }
-                                                                                
+

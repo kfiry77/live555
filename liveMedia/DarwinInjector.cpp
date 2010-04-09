@@ -11,14 +11,14 @@ more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
-59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 // "liveMedia"
-// Copyright (c) 1996-2005 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
 // An object that redirects one or more RTP/RTCP streams - forming a single
 // multimedia session - into a 'Darwin Streaming Server' (for subsequent
 // reflection to potentially arbitrarily many remote RTSP clients).
-// Implementation.
+// Implementation
 
 #include "DarwinInjector.hh"
 #include <GroupsockHelper.hh>
@@ -27,7 +27,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 
 class SubstreamDescriptor {
 public:
-  SubstreamDescriptor(RTPSink* rtpSink, RTCPInstance* rtcpInstance);
+  SubstreamDescriptor(RTPSink* rtpSink, RTCPInstance* rtcpInstance, unsigned trackId);
   ~SubstreamDescriptor();
 
   SubstreamDescriptor*& next() { return fNext; }
@@ -70,20 +70,26 @@ Boolean DarwinInjector::lookupByName(UsageEnvironment& env, char const* name,
 DarwinInjector::DarwinInjector(UsageEnvironment& env,
 			       char const* applicationName, int verbosityLevel)
   : Medium(env),
-    fApplicationName(applicationName), fVerbosityLevel(verbosityLevel),
+    fApplicationName(strDup(applicationName)), fVerbosityLevel(verbosityLevel),
     fRTSPClient(NULL), fSubstreamSDPSizes(0),
-    fHeadSubstream(NULL), fTailSubstream(NULL) {
-} 
+    fHeadSubstream(NULL), fTailSubstream(NULL), fSession(NULL), fLastTrackId(0) {
+}
 
 DarwinInjector::~DarwinInjector() {
+  if (fSession != NULL) { // close down and delete the session
+    fRTSPClient->teardownMediaSession(*fSession);
+    Medium::close(fSession);
+  }
+
   delete fHeadSubstream;
+  delete[] (char*)fApplicationName;
   Medium::close(fRTSPClient);
 }
 
 void DarwinInjector::addStream(RTPSink* rtpSink, RTCPInstance* rtcpInstance) {
   if (rtpSink == NULL) return; // "rtpSink" should be non-NULL
 
-  SubstreamDescriptor* newDescriptor = new SubstreamDescriptor(rtpSink, rtcpInstance);
+  SubstreamDescriptor* newDescriptor = new SubstreamDescriptor(rtpSink, rtcpInstance, ++fLastTrackId);
   if (fHeadSubstream == NULL) {
     fHeadSubstream = fTailSubstream = newDescriptor;
   } else {
@@ -103,10 +109,10 @@ Boolean DarwinInjector
 		 char const* remoteUserName,
 		 char const* remotePassword,
 		 char const* sessionAuthor,
-		 char const* sessionCopyright) {
+		 char const* sessionCopyright,
+		 int timeout) {
   char* sdp = NULL;
   char* url = NULL;
-  MediaSession* session = NULL;
   Boolean success = False; // until we learn otherwise
 
   do {
@@ -134,7 +140,7 @@ Boolean DarwinInjector
       "t=0 0\r\n"
       "a=x-qt-text-nam:%s\r\n"
       "a=x-qt-text-inf:%s\r\n"
-      "a=x-qt-text-cmt:%s\r\n"
+      "a=x-qt-text-cmt:source application:%s\r\n"
       "a=x-qt-text-aut:%s\r\n"
       "a=x-qt-text-cpy:%s\r\n";
       // plus, %s for each substream SDP
@@ -181,19 +187,19 @@ Boolean DarwinInjector
     Boolean announceSuccess;
     if (remoteUserName[0] != '\0' || remotePassword[0] != '\0') {
       announceSuccess
-	= fRTSPClient->announceWithPassword(url, sdp, remoteUserName, remotePassword);
+	= fRTSPClient->announceWithPassword(url, sdp, remoteUserName, remotePassword, timeout);
     } else {
-      announceSuccess = fRTSPClient->announceSDPDescription(url, sdp);
+      announceSuccess = fRTSPClient->announceSDPDescription(url, sdp, NULL, timeout);
     }
     if (!announceSuccess) break;
 
     // Tell the remote server to start receiving the stream from us.
     // (To do this, we first create a "MediaSession" object from the SDP description.)
-    session = MediaSession::createNew(envir(), sdp);
-    if (session == NULL) break;
+    fSession = MediaSession::createNew(envir(), sdp);
+    if (fSession == NULL) break;
 
     ss = fHeadSubstream;
-    MediaSubsessionIterator iter(*session);
+    MediaSubsessionIterator iter(*fSession);
     MediaSubsession* subsession;
     ss = fHeadSubstream;
     unsigned streamChannelId = 0;
@@ -218,7 +224,7 @@ Boolean DarwinInjector
     if (subsession != NULL) break; // an error occurred above
 
     // Tell the RTSP server to start:
-    if (!fRTSPClient->playMediaSession(*session)) break;
+    if (!fRTSPClient->playMediaSession(*fSession)) break;
 
     // Finally, make sure that the output TCP buffer is a reasonable size:
     increaseSendBufferTo(envir(), fRTSPClient->socketNum(), 100*1024);
@@ -227,8 +233,7 @@ Boolean DarwinInjector
   } while (0);
 
   delete[] sdp;
-  delete[] url; 
-  Medium::close(session);
+  delete[] url;
   return success;
 }
 
@@ -239,10 +244,8 @@ Boolean DarwinInjector::isDarwinInjector() const {
 
 ////////// SubstreamDescriptor implementation //////////
 
-static unsigned lastTrackId = 0;
-
 SubstreamDescriptor::SubstreamDescriptor(RTPSink* rtpSink,
-					 RTCPInstance* rtcpInstance)
+					 RTCPInstance* rtcpInstance, unsigned trackId)
   : fNext(NULL), fRTPSink(rtpSink), fRTCPInstance(rtcpInstance) {
   // Create the SDP description for this substream
   char const* mediaType = fRTPSink->sdpMediaType();
@@ -276,7 +279,7 @@ SubstreamDescriptor::SubstreamDescriptor(RTPSink* rtpSink,
   char const* auxSDPLine = fRTPSink->auxSDPLine();
   if (auxSDPLine == NULL) auxSDPLine = "";
   unsigned auxSDPLineSize = strlen(auxSDPLine);
-  
+
   char const* const sdpFmt =
     "m=%s 0 RTP/AVP %u\r\n"
     "%s" // "a=rtpmap:" line (if present)
@@ -293,9 +296,10 @@ SubstreamDescriptor::SubstreamDescriptor(RTPSink* rtpSink,
           rtpPayloadType, // m= <fmt list>
           rtpmapLine, // a=rtpmap:... (if present)
           auxSDPLine, // optional extra SDP line
-          ++lastTrackId); // a=control:<track-id>
+          trackId); // a=control:<track-id>
   fSDPLines = strDup(sdpLines);
   delete[] sdpLines;
+  delete[] rtpmapLine;
 }
 
 SubstreamDescriptor::~SubstreamDescriptor() {

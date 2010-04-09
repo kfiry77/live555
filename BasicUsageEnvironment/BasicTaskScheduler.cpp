@@ -11,14 +11,13 @@ more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
-59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
-// Copyright (c) 1996-2000 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
 // Basic Usage Environment: for a simple, non-scripted, console application
 // Implementation
 
 
-#ifndef IMN_PIM
 #include "BasicUsageEnvironment.hh"
 #include "HandlerSet.hh"
 #include <stdio.h>
@@ -47,7 +46,7 @@ BasicTaskScheduler::~BasicTaskScheduler() {
 
 void BasicTaskScheduler::SingleStep(unsigned maxDelayTime) {
   fd_set readSet = fReadSet; // make a copy for this select() call
-  
+
   DelayInterval const& timeToDelay = fDelayQueue.timeToNextAlarm();
   struct timeval tv_timeToDelay;
   tv_timeToDelay.tv_sec = timeToDelay.seconds();
@@ -66,7 +65,7 @@ void BasicTaskScheduler::SingleStep(unsigned maxDelayTime) {
     tv_timeToDelay.tv_sec = maxDelayTime/MILLION;
     tv_timeToDelay.tv_usec = maxDelayTime%MILLION;
   }
-  
+
   int selectResult = select(fMaxNumSockets, &readSet, NULL, NULL,
 			    &tv_timeToDelay);
   if (selectResult < 0) {
@@ -75,12 +74,12 @@ void BasicTaskScheduler::SingleStep(unsigned maxDelayTime) {
     // For some unknown reason, select() in Windoze sometimes fails with WSAEINVAL if
     // it was called with no entries set in "readSet".  If this happens, ignore it:
     if (err == WSAEINVAL && readSet.fd_count == 0) {
-      err = 0;
+      err = EINTR;
       // To stop this from happening again, create a dummy readable socket:
       int dummySocketNum = socket(AF_INET, SOCK_DGRAM, 0);
       FD_SET((unsigned)dummySocketNum, &fReadSet);
     }
-    if (err != 0) {
+    if (err != EINTR) {
 #else
     if (errno != EINTR && errno != EAGAIN) {
 #endif
@@ -88,13 +87,10 @@ void BasicTaskScheduler::SingleStep(unsigned maxDelayTime) {
 #if !defined(_WIN32_WCE)
 	perror("BasicTaskScheduler::SingleStep(): select() fails");
 #endif
-	exit(0);
+	abort();
       }
   }
-  
-  // Handle any delayed event that may have come due:
-  fDelayQueue.handleAlarm();
-  
+
   // Call the handler function for one readable socket:
   HandlerIterator iter(*fReadHandlers);
   HandlerDescriptor* handler;
@@ -137,14 +133,18 @@ void BasicTaskScheduler::SingleStep(unsigned maxDelayTime) {
     }
     if (handler == NULL) fLastHandledSocketNum = -1;//because we didn't call a handler
   }
+
+  // Also handle any delayed event that may have come due.  (Note that we do this *after* calling a socket
+  // handler, in case the delayed event handler modifies the set of readable socket.)
+  fDelayQueue.handleAlarm();
 }
 
 void BasicTaskScheduler::turnOnBackgroundReadHandling(int socketNum,
 				BackgroundHandlerProc* handlerProc,
 				void* clientData) {
   if (socketNum < 0) return;
-  FD_SET((unsigned)socketNum, &fReadSet);
   fReadHandlers->assignHandler(socketNum, handlerProc, clientData);
+  FD_SET((unsigned)socketNum, &fReadSet);
 
   if (socketNum+1 > fMaxNumSockets) {
     fMaxNumSockets = socketNum+1;
@@ -160,5 +160,17 @@ void BasicTaskScheduler::turnOffBackgroundReadHandling(int socketNum) {
     --fMaxNumSockets;
   }
 }
-#endif
 
+void BasicTaskScheduler::moveSocketHandling(int oldSocketNum, int newSocketNum) {
+  if (oldSocketNum < 0 || newSocketNum < 0) return; // sanity check
+  FD_CLR((unsigned)oldSocketNum, &fReadSet);
+  fReadHandlers->moveHandler(oldSocketNum, newSocketNum);
+  FD_SET((unsigned)newSocketNum, &fReadSet);
+
+  if (oldSocketNum+1 == fMaxNumSockets) {
+    --fMaxNumSockets;
+  }
+  if (newSocketNum+1 > fMaxNumSockets) {
+    fMaxNumSockets = newSocketNum+1;
+  }
+}

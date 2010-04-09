@@ -11,9 +11,9 @@ more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
-59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
-// Copyright (c) 1996-2001 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
 // Usage Environment
 // C++ header
 
@@ -112,7 +112,7 @@ public:
         // Sets "prevTask" to NULL afterwards.
 
   virtual void rescheduleDelayedTask(TaskToken& task,
-				     int microseconds, TaskFunc* proc,
+				     int64_t microseconds, TaskFunc* proc,
 				     void* clientData);
   // Combines "unscheduleDelayedTask()" with "scheduleDelayedTask()"
   // (setting "task" to the new task token).
@@ -128,6 +128,8 @@ public:
 				BackgroundHandlerProc* handlerProc,
 				void* clientData) = 0;
   virtual void turnOffBackgroundReadHandling(int socketNum) = 0;
+  virtual void moveSocketHandling(int oldSocketNum, int newSocketNum) = 0;
+        // Changes any socket handling for "oldSocketNum" so that occurs with "newSocketNum" instead.
 
   virtual void doEventLoop(char* watchVariable = NULL) = 0;
 	// Stops the current thread of control from proceeding,
