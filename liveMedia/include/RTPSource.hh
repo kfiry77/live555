@@ -63,6 +63,9 @@ public:
     // hack to allow sending RTP over TCP (RFC 2236, section 10.12)
     fRTPInterface.setStreamSocket(sockNum, streamChannelId);
   }
+  void setServerRequestAlternativeByteHandler(int socketNum, ServerRequestAlternativeByteHandler* handler, void* clientData) {
+    fRTPInterface.setServerRequestAlternativeByteHandler(socketNum, handler, clientData);
+  }
 
   void setAuxilliaryReadHandler(AuxHandlerFunc* handlerFunc,
                                 void* handlerClientData) {
@@ -175,7 +178,7 @@ public:
   double totNumKBytesReceived() const;
 
   unsigned totNumPacketsExpected() const {
-    return fHighestExtSeqNumReceived - fBaseExtSeqNumReceived;
+    return (fHighestExtSeqNumReceived - fBaseExtSeqNumReceived) + 1;
   }
 
   unsigned baseExtSeqNumReceived() const { return fBaseExtSeqNumReceived; }
