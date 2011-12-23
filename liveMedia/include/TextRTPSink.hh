@@ -14,32 +14,28 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 // "liveMedia"
-// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
-// A HTTP Sink specifically for MPEG Video
+// Copyright (c) 1996-2012 Live Networks, Inc.  All rights reserved.
+// A generic RTP sink for text codecs (abstract base class)
 // C++ header
 
-#ifndef _MPEG_1OR2_VIDEO_HTTP_SINK_HH
-#define _MPEG_1OR2_VIDEO_HTTP_SINK_HH
+#ifndef _TEXT_RTP_SINK_HH
+#define _TEXT_RTP_SINK_HH
 
-#ifndef _HTTP_SINK_HH
-#include "HTTPSink.hh"
+#ifndef _MULTI_FRAMED_RTP_SINK_HH
+#include "MultiFramedRTPSink.hh"
 #endif
 
-class MPEG1or2VideoHTTPSink: public HTTPSink {
-public:
-  static MPEG1or2VideoHTTPSink* createNew(UsageEnvironment& env, Port ourPort);
-  // if ourPort.num() == 0, we'll choose (& return) port
-
+class TextRTPSink: public MultiFramedRTPSink {
 protected:
-  MPEG1or2VideoHTTPSink(UsageEnvironment& env, int ourSocket);
-      // called only by createNew()
-  virtual ~MPEG1or2VideoHTTPSink();
+  TextRTPSink(UsageEnvironment& env,
+	      Groupsock* rtpgs, unsigned char rtpPayloadType,
+	      unsigned rtpTimestampFrequency,
+	      char const* rtpPayloadFormatName);
+  // (we're an abstract base class)
+  virtual ~TextRTPSink();
 
 private: // redefined virtual functions:
-  virtual Boolean isUseableFrame(unsigned char* framePtr, unsigned frameSize);
-
-private:
-  Boolean fHaveSeenFirstVSH;
+  virtual char const* sdpMediaType() const;
 };
 
 #endif

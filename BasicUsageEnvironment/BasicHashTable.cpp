@@ -13,7 +13,7 @@ You should have received a copy of the GNU Lesser General Public License
 along with this library; if not, write to the Free Software Foundation, Inc.,
 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
-// Copyright (c) 1996-2010 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2012 Live Networks, Inc.  All rights reserved.
 // Basic Hash Table implementation
 // Implementation
 
@@ -263,10 +263,10 @@ unsigned BasicHashTable::hashIndexFromKey(char const* key) const {
     }
     result &= fMask;
   } else if (fKeyType == ONE_WORD_HASH_KEYS) {
-    result = randomIndex((unsigned long)key);
+    result = randomIndex((uintptr_t)key);
   } else {
     unsigned* k = (unsigned*)key;
-    unsigned long sum = 0;
+    uintptr_t sum = 0;
     for (int i = 0; i < fKeyType; ++i) {
       sum += k[i];
     }
@@ -275,4 +275,3 @@ unsigned BasicHashTable::hashIndexFromKey(char const* key) const {
 
   return result;
 }
-
