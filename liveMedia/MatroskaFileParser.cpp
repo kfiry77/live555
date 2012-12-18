@@ -14,7 +14,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 // "liveMedia"
-// Copyright (c) 1996-2012 Live Networks, Inc.  All rights reserved.
+// Copyright (c) 1996-2013 Live Networks, Inc.  All rights reserved.
 // A parser for a Matroska file.
 // Implementation
 
@@ -100,8 +100,7 @@ void MatroskaFileParser::continueParsing() {
     }
   }
 
-  // We successfully parsed the file's 'Track' headers (or else there was no input source, because the specified file name
-  // didn't exist).  Call our 'done' function now:
+  // We successfully parsed the file's 'Track' headers.  Call our 'done' function now:
   if (fOnEndFunc != NULL) (*fOnEndFunc)(fOnEndClientData);
 }
 
@@ -1133,7 +1132,8 @@ Boolean MatroskaFileParser::parseEBMLVal_float(EBMLDataSize& size, float& result
   unsigned resultAsUnsigned;
   if (!parseEBMLVal_unsigned(size, resultAsUnsigned)) return False;
 
-  result = *(float*)&resultAsUnsigned;
+  if (sizeof result != sizeof resultAsUnsigned) return False;
+  memcpy(&result, &resultAsUnsigned, sizeof result);
   return True;
 }
 

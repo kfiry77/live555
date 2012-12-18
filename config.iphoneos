@@ -1,5 +1,5 @@
 # Change the following version number, if necessary, before running "genMakefiles iphoneos"
-IOS_VERSION =		5.1
+IOS_VERSION =		6.0
 
 DEVELOPER_PATH =	/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer
 TOOL_PATH =		$(DEVELOPER_PATH)/usr/bin
@@ -14,7 +14,7 @@ CPLUSPLUS_COMPILER =    $(TOOL_PATH)/g++
 CPLUSPLUS_FLAGS =       $(COMPILE_OPTS) -Wall
 OBJ =                   o
 LINK =                  $(TOOL_PATH)/g++ -o 
-LINK_OPTS =             -L. -arch armv7 --sysroot=$(SDK)
+LINK_OPTS =             -L. -arch armv7 --sysroot=$(SDK) -L$(SDK)/usr/lib/system
 CONSOLE_LINK_OPTS =     $(LINK_OPTS)
 LIBRARY_LINK =          libtool -s -o 
 LIBRARY_LINK_OPTS =

@@ -14,7 +14,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 **********/
 /* "groupsock" interface
- * Copyright (c) 1996-2012 Live Networks, Inc.  All rights reserved.
+ * Copyright (c) 1996-2013 Live Networks, Inc.  All rights reserved.
  * Common include files, typically used for networking
  */
 
@@ -29,9 +29,22 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <ws2tcpip.h>
 #endif
 #include <windows.h>
+#include <errno.h>
 #include <string.h>
 
 #define closeSocket closesocket
+#ifdef EWOULDBLOCK
+#undef EWOULDBLOCK
+#endif
+#ifdef EINPROGRESS
+#undef EINPROGRESS
+#endif
+#ifdef EAGAIN
+#undef EAGAIN
+#endif
+#ifdef EINTR
+#undef EINTR
+#endif
 #define EWOULDBLOCK WSAEWOULDBLOCK
 #define EINPROGRESS WSAEWOULDBLOCK
 #define EAGAIN WSAEWOULDBLOCK
