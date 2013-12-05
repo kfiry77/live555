@@ -30,9 +30,10 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 RTSPClient* RTSPClient::createNew(UsageEnvironment& env, char const* rtspURL,
 				  int verbosityLevel,
 				  char const* applicationName,
-				  portNumBits tunnelOverHTTPPortNum) {
+				  portNumBits tunnelOverHTTPPortNum,
+				  int socketNumToServer) {
   return new RTSPClient(env, rtspURL,
-			verbosityLevel, applicationName, tunnelOverHTTPPortNum);
+			verbosityLevel, applicationName, tunnelOverHTTPPortNum, socketNumToServer);
 }
 
 unsigned RTSPClient::sendDescribeCommand(responseHandler* responseHandler, Authenticator* authenticator) {
@@ -295,16 +296,24 @@ unsigned RTSPClient::responseBufferSize = 20000; // default value; you can reass
 
 RTSPClient::RTSPClient(UsageEnvironment& env, char const* rtspURL,
 		       int verbosityLevel, char const* applicationName,
-		       portNumBits tunnelOverHTTPPortNum)
+		       portNumBits tunnelOverHTTPPortNum, int socketNumToServer)
   : Medium(env),
-    fVerbosityLevel(verbosityLevel), fCSeq(1),
+    fVerbosityLevel(verbosityLevel), fCSeq(1), fServerAddress(0),
     fTunnelOverHTTPPortNum(tunnelOverHTTPPortNum), fUserAgentHeaderStr(NULL), fUserAgentHeaderStrLen(0),
-    fInputSocketNum(-1), fOutputSocketNum(-1), fServerAddress(0), fBaseURL(NULL), fTCPStreamIdCount(0),
+    fInputSocketNum(-1), fOutputSocketNum(-1), fBaseURL(NULL), fTCPStreamIdCount(0),
     fLastSessionId(NULL), fSessionTimeoutParameter(0), fSessionCookieCounter(0), fHTTPTunnelingConnectionIsPending(False) {
   setBaseURL(rtspURL);
 
   fResponseBuffer = new char[responseBufferSize+1];
   resetResponseBuffer();
+
+  if (socketNumToServer >= 0) {
+    // This socket number is (assumed to be) already connected to the server.
+    // Use it, and arrange to handle responses to requests sent on it:
+    fInputSocketNum = fOutputSocketNum = socketNumToServer;
+    envir().taskScheduler().setBackgroundHandling(fInputSocketNum, SOCKET_READABLE|SOCKET_EXCEPTION,
+						  (TaskScheduler::BackgroundHandlerProc*)&incomingDataHandler, this);
+  }
 
   // Set the "User-Agent:" header to use in each request:
   char const* const libName = "LIVE555 Streaming Media v";
@@ -325,14 +334,11 @@ RTSPClient::RTSPClient(UsageEnvironment& env, char const* rtspURL,
 }
 
 RTSPClient::~RTSPClient() {
+  RTPInterface::clearServerRequestAlternativeByteHandler(envir(), fInputSocketNum); // in case we were receiving RTP-over-TCP
   reset();
 
   delete[] fResponseBuffer;
   delete[] fUserAgentHeaderStr;
-}
-
-Boolean RTSPClient::isRTSPClient() const {
-  return True;
 }
 
 void RTSPClient::reset() {
@@ -347,182 +353,15 @@ void RTSPClient::reset() {
   delete[] fLastSessionId; fLastSessionId = NULL;
 }
 
-void RTSPClient::resetTCPSockets() {
-  if (fInputSocketNum >= 0) {
-    envir().taskScheduler().disableBackgroundHandling(fInputSocketNum);
-    ::closeSocket(fInputSocketNum);
-    if (fOutputSocketNum != fInputSocketNum) {
-      envir().taskScheduler().disableBackgroundHandling(fOutputSocketNum);
-      ::closeSocket(fOutputSocketNum);
-    }
-  }
-  fInputSocketNum = fOutputSocketNum = -1;
-}
-
-void RTSPClient::resetResponseBuffer() {
-  fResponseBytesAlreadySeen = 0;
-  fResponseBufferBytesLeft = responseBufferSize;
-}
-
 void RTSPClient::setBaseURL(char const* url) {
   delete[] fBaseURL; fBaseURL = strDup(url);
 }
 
-int RTSPClient::openConnection() {
-  do {
-    // Set up a connection to the server.  Begin by parsing the URL:
+int RTSPClient::grabSocket() {
+  int inputSocket = fInputSocketNum;
+  fInputSocketNum = -1;
 
-    char* username;
-    char* password;
-    NetAddress destAddress;
-    portNumBits urlPortNum;
-    char const* urlSuffix;
-    if (!parseRTSPURL(envir(), fBaseURL, username, password, destAddress, urlPortNum, &urlSuffix)) break;
-    portNumBits destPortNum = fTunnelOverHTTPPortNum == 0 ? urlPortNum : fTunnelOverHTTPPortNum;
-    if (username != NULL || password != NULL) {
-      fCurrentAuthenticator.setUsernameAndPassword(username, password);
-      delete[] username;
-      delete[] password;
-    }
-
-    // We don't yet have a TCP socket (or we used to have one, but it got closed).  Set it up now.
-    fInputSocketNum = fOutputSocketNum = setupStreamSocket(envir(), 0);
-    if (fInputSocketNum < 0) break;
-    ignoreSigPipeOnSocket(fInputSocketNum); // so that servers on the same host that killed don't also kill us
-      
-    // Connect to the remote endpoint:
-    fServerAddress = *(netAddressBits*)(destAddress.data());
-    int connectResult = connectToServer(fInputSocketNum, destPortNum);
-    if (connectResult < 0) break;
-    else if (connectResult > 0) {
-      // The connection succeeded.  Arrange to handle responses to requests sent on it:
-      envir().taskScheduler().setBackgroundHandling(fInputSocketNum, SOCKET_READABLE|SOCKET_EXCEPTION,
-						    (TaskScheduler::BackgroundHandlerProc*)&incomingDataHandler, this);
-    }
-    return connectResult;
-  } while (0);
-  
-  resetTCPSockets();
-  return -1;
-}
-
-int RTSPClient::connectToServer(int socketNum, portNumBits remotePortNum) {
-  MAKE_SOCKADDR_IN(remoteName, fServerAddress, htons(remotePortNum));
-  if (fVerbosityLevel >= 1) {
-    envir() << "Opening connection to " << AddressString(remoteName).val() << ", port " << remotePortNum << "...\n";
-  }
-  if (connect(socketNum, (struct sockaddr*) &remoteName, sizeof remoteName) != 0) {
-    int const err = envir().getErrno();
-    if (err == EINPROGRESS || err == EWOULDBLOCK) {
-      // The connection is pending; we'll need to handle it later.  Wait for our socket to be 'writable', or have an exception.
-      envir().taskScheduler().setBackgroundHandling(socketNum, SOCKET_WRITABLE|SOCKET_EXCEPTION,
-						    (TaskScheduler::BackgroundHandlerProc*)&connectionHandler, this);
-      return 0;
-    }
-    envir().setResultErrMsg("connect() failed: ");
-    if (fVerbosityLevel >= 1) envir() << "..." << envir().getResultMsg() << "\n";
-    return -1;
-  }
-  if (fVerbosityLevel >= 1) envir() << "...local connection opened\n";
-
-  return 1;
-}
-
-char*
-RTSPClient::createAuthenticatorString(char const* cmd, char const* url) {
-  Authenticator& auth = fCurrentAuthenticator; // alias, for brevity
-  if (auth.realm() != NULL && auth.username() != NULL && auth.password() != NULL) {
-    // We have a filled-in authenticator, so use it:
-    char* authenticatorStr;
-    if (auth.nonce() != NULL) { // Digest authentication
-      char const* const authFmt =
-	"Authorization: Digest username=\"%s\", realm=\"%s\", "
-	"nonce=\"%s\", uri=\"%s\", response=\"%s\"\r\n";
-      char const* response = auth.computeDigestResponse(cmd, url);
-      unsigned authBufSize = strlen(authFmt)
-	+ strlen(auth.username()) + strlen(auth.realm())
-	+ strlen(auth.nonce()) + strlen(url) + strlen(response);
-      authenticatorStr = new char[authBufSize];
-      sprintf(authenticatorStr, authFmt,
-	      auth.username(), auth.realm(),
-	      auth.nonce(), url, response);
-      auth.reclaimDigestResponse(response);
-    } else { // Basic authentication
-      char const* const authFmt = "Authorization: Basic %s\r\n";
-
-      unsigned usernamePasswordLength = strlen(auth.username()) + 1 + strlen(auth.password());
-      char* usernamePassword = new char[usernamePasswordLength+1];
-      sprintf(usernamePassword, "%s:%s", auth.username(), auth.password());
-
-      char* response = base64Encode(usernamePassword, usernamePasswordLength);
-      unsigned const authBufSize = strlen(authFmt) + strlen(response) + 1;
-      authenticatorStr = new char[authBufSize];
-      sprintf(authenticatorStr, authFmt, response);
-      delete[] response; delete[] usernamePassword;
-    }
-
-    return authenticatorStr;
-  }
-
-  // We don't have a (filled-in) authenticator.
-  return strDup("");
-}
-
-static char* createSessionString(char const* sessionId) {
-  char* sessionStr;
-  if (sessionId != NULL) {
-    sessionStr = new char[20+strlen(sessionId)];
-    sprintf(sessionStr, "Session: %s\r\n", sessionId);
-  } else {
-    sessionStr = strDup("");
-  }
-  return sessionStr;
-}
-
-static char* createScaleString(float scale, float currentScale) {
-  char buf[100];
-  if (scale == 1.0f && currentScale == 1.0f) {
-    // This is the default value; we don't need a "Scale:" header:
-    buf[0] = '\0';
-  } else {
-    Locale l("C", Numeric);
-    sprintf(buf, "Scale: %f\r\n", scale);
-  }
-
-  return strDup(buf);
-}
-
-static char* createRangeString(double start, double end, char const* absStartTime, char const* absEndTime) {
-  char buf[100];
-
-  if (absStartTime != NULL) {
-    // Create a "Range:" header that specifies 'absolute' time values:
-
-    if (absEndTime == NULL) {
-      // There's no end time:
-      snprintf(buf, sizeof buf, "Range: clock=%s-\r\n", absStartTime);
-    } else {
-      // There's both a start and an end time; include them both in the "Range:" hdr
-      snprintf(buf, sizeof buf, "Range: clock=%s-%s\r\n", absStartTime, absEndTime);
-    }
-  } else {
-    // Create a "Range:" header that specifies relative (i.e., NPT) time values:
-
-    if (start < 0) {
-      // We're resuming from a PAUSE; there's no "Range:" header at all
-      buf[0] = '\0';
-    } else if (end < 0) {
-      // There's no end time:
-      Locale l("C", Numeric);
-      sprintf(buf, "Range: npt=%.3f-\r\n", start);
-    } else {
-      // There's both a start and an end time; include them both in the "Range:" hdr
-      Locale l("C", Numeric);
-      sprintf(buf, "Range: npt=%.3f-%.3f\r\n", start, end);
-    }
-  }
-
-  return strDup(buf);
+  return inputSocket;
 }
 
 unsigned RTSPClient::sendRequest(RequestRecord* request) {
@@ -538,7 +377,7 @@ unsigned RTSPClient::sendRequest(RequestRecord* request) {
       else if (connectResult == 0) {
 	// A connection is pending
         connectionIsPending = True;
-      } // else the connection succeeded.  Continue sending the command.u
+      } // else the connection succeeded.  Continue sending the command.
     }
     if (connectionIsPending) {
       fRequestsAwaitingConnection.enqueue(request);
@@ -567,6 +406,13 @@ unsigned RTSPClient::sendRequest(RequestRecord* request) {
     char* contentLengthHeader = (char*)""; // by default
     Boolean contentLengthHeaderWasAllocated = False;
 
+    if (!setRequestFields(request,
+			  cmdURL, cmdURLWasAllocated,
+			  protocolStr,
+			  extraHeaders, extraHeadersWereAllocated)) {
+      break;
+    }
+
     char const* contentStr = request->contentStr(); // by default
     if (contentStr == NULL) contentStr = "";
     unsigned contentStrLen = strlen(contentStr);
@@ -578,166 +424,6 @@ unsigned RTSPClient::sendRequest(RequestRecord* request) {
       contentLengthHeader = new char[contentLengthHeaderSize];
       sprintf(contentLengthHeader, contentLengthHeaderFmt, contentStrLen);
       contentLengthHeaderWasAllocated = True;
-    }
-
-    if (strcmp(request->commandName(), "DESCRIBE") == 0) {
-      extraHeaders = (char*)"Accept: application/sdp\r\n";
-    } else if (strcmp(request->commandName(), "OPTIONS") == 0) {
-    } else if (strcmp(request->commandName(), "ANNOUNCE") == 0) {
-      extraHeaders = (char*)"Content-Type: application/sdp\r\n";
-    } else if (strcmp(request->commandName(), "SETUP") == 0) {
-      MediaSubsession& subsession = *request->subsession();
-      Boolean streamUsingTCP = (request->booleanFlags()&0x1) != 0;
-      Boolean streamOutgoing = (request->booleanFlags()&0x2) != 0;
-      Boolean forceMulticastOnUnspecified = (request->booleanFlags()&0x4) != 0;
-
-      char const *prefix, *separator, *suffix;
-      constructSubsessionURL(subsession, prefix, separator, suffix);
-
-      char const* transportFmt;
-      if (strcmp(subsession.protocolName(), "UDP") == 0) {
-	suffix = "";
-	transportFmt = "Transport: RAW/RAW/UDP%s%s%s=%d-%d\r\n";
-      } else {
-	transportFmt = "Transport: RTP/AVP%s%s%s=%d-%d\r\n";
-      }
-
-      cmdURL = new char[strlen(prefix) + strlen(separator) + strlen(suffix) + 1];
-      cmdURLWasAllocated = True;
-      sprintf(cmdURL, "%s%s%s", prefix, separator, suffix);
-
-      // Construct a "Transport:" header.
-      char const* transportTypeStr;
-      char const* modeStr = streamOutgoing ? ";mode=receive" : "";
-          // Note: I think the above is nonstandard, but DSS wants it this way
-      char const* portTypeStr;
-      portNumBits rtpNumber, rtcpNumber;
-      if (streamUsingTCP) { // streaming over the RTSP connection
-	transportTypeStr = "/TCP;unicast";
-	portTypeStr = ";interleaved";
-	rtpNumber = fTCPStreamIdCount++;
-	rtcpNumber = fTCPStreamIdCount++;
-      } else { // normal RTP streaming
-	unsigned connectionAddress = subsession.connectionEndpointAddress();
-        Boolean requestMulticastStreaming
-	  = IsMulticastAddress(connectionAddress) || (connectionAddress == 0 && forceMulticastOnUnspecified);
-	transportTypeStr = requestMulticastStreaming ? ";multicast" : ";unicast";
-	portTypeStr = ";client_port";
-	rtpNumber = subsession.clientPortNum();
-	if (rtpNumber == 0) {
-	  envir().setResultMsg("Client port number unknown\n");
-	  delete[] cmdURL;
-	  break;
-	}
-	rtcpNumber = rtpNumber + 1;
-      }
-      unsigned transportSize = strlen(transportFmt)
-	+ strlen(transportTypeStr) + strlen(modeStr) + strlen(portTypeStr) + 2*5 /* max port len */;
-      char* transportStr = new char[transportSize];
-      sprintf(transportStr, transportFmt,
-	      transportTypeStr, modeStr, portTypeStr, rtpNumber, rtcpNumber);
-
-      // When sending more than one "SETUP" request, include a "Session:" header in the 2nd and later commands:
-      char* sessionStr = createSessionString(fLastSessionId);
-
-      // The "Transport:" and "Session:" (if present) headers make up the 'extra headers':
-      extraHeaders = new char[transportSize + strlen(sessionStr)];
-      extraHeadersWereAllocated = True;
-      sprintf(extraHeaders, "%s%s", transportStr, sessionStr);
-      delete[] transportStr; delete[] sessionStr;
-    } else if (strcmp(request->commandName(), "GET") == 0 || strcmp(request->commandName(), "POST") == 0) {
-      // We will be sending a HTTP (not a RTSP) request.
-      // Begin by re-parsing our RTSP URL, just to get the stream name, which we'll use as our 'cmdURL' in the subsequent request:
-      char* username;
-      char* password;
-      NetAddress destAddress;
-      portNumBits urlPortNum;
-      if (!parseRTSPURL(envir(), fBaseURL, username, password, destAddress, urlPortNum, (char const**)&cmdURL)) break;
-      if (cmdURL[0] == '\0') cmdURL = (char*)"/";
-      delete[] username;
-      delete[] password;
-
-      protocolStr = "HTTP/1.0";
-
-      if (strcmp(request->commandName(), "GET") == 0) {
-	// Create a 'session cookie' string, using MD5:
-	struct {
-	  struct timeval timestamp;
-	  unsigned counter;
-	} seedData;
-	gettimeofday(&seedData.timestamp, NULL);
-	seedData.counter = ++fSessionCookieCounter;
-	our_MD5Data((unsigned char*)(&seedData), sizeof seedData, fSessionCookie);
-	// DSS seems to require that the 'session cookie' string be 22 bytes long:
-	fSessionCookie[23] = '\0';
-	
-	char const* const extraHeadersFmt =
-	  "x-sessioncookie: %s\r\n"
-	  "Accept: application/x-rtsp-tunnelled\r\n"
-	  "Pragma: no-cache\r\n"
-	  "Cache-Control: no-cache\r\n";
-	unsigned extraHeadersSize = strlen(extraHeadersFmt)
-	  + strlen(fSessionCookie);
-	extraHeaders = new char[extraHeadersSize];
-	extraHeadersWereAllocated = True;
-	sprintf(extraHeaders, extraHeadersFmt,
-	fSessionCookie);
-      } else { // "POST"
-	char const* const extraHeadersFmt =
-	  "x-sessioncookie: %s\r\n"
-	  "Content-Type: application/x-rtsp-tunnelled\r\n"
-	  "Pragma: no-cache\r\n"
-	  "Cache-Control: no-cache\r\n"
-	  "Content-Length: 32767\r\n"
-	  "Expires: Sun, 9 Jan 1972 00:00:00 GMT\r\n";
-	unsigned extraHeadersSize = strlen(extraHeadersFmt)
-	  + strlen(fSessionCookie);
-	extraHeaders = new char[extraHeadersSize];
-	extraHeadersWereAllocated = True;
-	sprintf(extraHeaders, extraHeadersFmt,
-		fSessionCookie);
-      }
-    } else { // "PLAY", "PAUSE", "TEARDOWN", "RECORD", "SET_PARAMETER", "GET_PARAMETER"
-      // First, make sure that we have a RTSP session in progress
-      if (fLastSessionId == NULL) {
-	envir().setResultMsg("No RTSP session is currently in progress\n");
-	break;
-      }
-
-      char const* sessionId;
-      float originalScale;
-      if (request->session() != NULL) {
-	// Session-level operation
-	cmdURL = (char*)sessionURL(*request->session());
-
-	sessionId = fLastSessionId;
-	originalScale = request->session()->scale();
-      } else {
-	// Media-level operation
-	char const *prefix, *separator, *suffix;
-	constructSubsessionURL(*request->subsession(), prefix, separator, suffix);
-	cmdURL = new char[strlen(prefix) + strlen(separator) + strlen(suffix) + 1];
-	cmdURLWasAllocated = True;
-	sprintf(cmdURL, "%s%s%s", prefix, separator, suffix);
-	
-	sessionId = request->subsession()->sessionId();
-	originalScale = request->subsession()->scale();
-      }
-
-      if (strcmp(request->commandName(), "PLAY") == 0) {
-	// Create "Session:", "Scale:", and "Range:" headers; these make up the 'extra headers':
-	char* sessionStr = createSessionString(sessionId);
-	char* scaleStr = createScaleString(request->scale(), originalScale);
-	char* rangeStr = createRangeString(request->start(), request->end(), request->absStartTime(), request->absEndTime());
-	extraHeaders = new char[strlen(sessionStr) + strlen(scaleStr) + strlen(rangeStr) + 1];
-	extraHeadersWereAllocated = True;
-	sprintf(extraHeaders, "%s%s%s", sessionStr, scaleStr, rangeStr);
-	delete[] sessionStr; delete[] scaleStr; delete[] rangeStr;
-      } else {
-	// Create a "Session:" header; this makes up our 'extra headers':
-	extraHeaders = createSessionString(sessionId);
-	extraHeadersWereAllocated = True;
-      }
     }
 
     char* authenticatorStr = createAuthenticatorString(request->commandName(), fBaseURL);
@@ -815,6 +501,357 @@ unsigned RTSPClient::sendRequest(RequestRecord* request) {
   return 0;
 }
 
+static char* createSessionString(char const* sessionId) {
+  char* sessionStr;
+  if (sessionId != NULL) {
+    sessionStr = new char[20+strlen(sessionId)];
+    sprintf(sessionStr, "Session: %s\r\n", sessionId);
+  } else {
+    sessionStr = strDup("");
+  }
+  return sessionStr;
+}
+
+static char* createScaleString(float scale, float currentScale) {
+  char buf[100];
+  if (scale == 1.0f && currentScale == 1.0f) {
+    // This is the default value; we don't need a "Scale:" header:
+    buf[0] = '\0';
+  } else {
+    Locale l("C", Numeric);
+    sprintf(buf, "Scale: %f\r\n", scale);
+  }
+
+  return strDup(buf);
+}
+
+static char* createRangeString(double start, double end, char const* absStartTime, char const* absEndTime) {
+  char buf[100];
+
+  if (absStartTime != NULL) {
+    // Create a "Range:" header that specifies 'absolute' time values:
+
+    if (absEndTime == NULL) {
+      // There's no end time:
+      snprintf(buf, sizeof buf, "Range: clock=%s-\r\n", absStartTime);
+    } else {
+      // There's both a start and an end time; include them both in the "Range:" hdr
+      snprintf(buf, sizeof buf, "Range: clock=%s-%s\r\n", absStartTime, absEndTime);
+    }
+  } else {
+    // Create a "Range:" header that specifies relative (i.e., NPT) time values:
+
+    if (start < 0) {
+      // We're resuming from a PAUSE; there's no "Range:" header at all
+      buf[0] = '\0';
+    } else if (end < 0) {
+      // There's no end time:
+      Locale l("C", Numeric);
+      sprintf(buf, "Range: npt=%.3f-\r\n", start);
+    } else {
+      // There's both a start and an end time; include them both in the "Range:" hdr
+      Locale l("C", Numeric);
+      sprintf(buf, "Range: npt=%.3f-%.3f\r\n", start, end);
+    }
+  }
+
+  return strDup(buf);
+}
+
+Boolean RTSPClient::setRequestFields(RequestRecord* request,
+				     char*& cmdURL, Boolean& cmdURLWasAllocated,
+				     char const*& protocolStr,
+				     char*& extraHeaders, Boolean& extraHeadersWereAllocated
+				     ) {
+  // Set various fields that will appear in our outgoing request, depending upon the particular command that we are sending.
+
+  if (strcmp(request->commandName(), "DESCRIBE") == 0) {
+    extraHeaders = (char*)"Accept: application/sdp\r\n";
+  } else if (strcmp(request->commandName(), "OPTIONS") == 0) {
+    // If we're currently part of a session, create a "Session:" header (in case the server wants this to indicate
+    // client 'liveness); this makes up our 'extra headers':
+    extraHeaders = createSessionString(fLastSessionId);
+    extraHeadersWereAllocated = True;
+  } else if (strcmp(request->commandName(), "ANNOUNCE") == 0) {
+    extraHeaders = (char*)"Content-Type: application/sdp\r\n";
+  } else if (strcmp(request->commandName(), "SETUP") == 0) {
+    MediaSubsession& subsession = *request->subsession();
+    Boolean streamUsingTCP = (request->booleanFlags()&0x1) != 0;
+    Boolean streamOutgoing = (request->booleanFlags()&0x2) != 0;
+    Boolean forceMulticastOnUnspecified = (request->booleanFlags()&0x4) != 0;
+    
+    char const *prefix, *separator, *suffix;
+    constructSubsessionURL(subsession, prefix, separator, suffix);
+    
+    char const* transportFmt;
+    if (strcmp(subsession.protocolName(), "UDP") == 0) {
+      suffix = "";
+      transportFmt = "Transport: RAW/RAW/UDP%s%s%s=%d-%d\r\n";
+    } else {
+      transportFmt = "Transport: RTP/AVP%s%s%s=%d-%d\r\n";
+    }
+    
+    cmdURL = new char[strlen(prefix) + strlen(separator) + strlen(suffix) + 1];
+    cmdURLWasAllocated = True;
+    sprintf(cmdURL, "%s%s%s", prefix, separator, suffix);
+    
+    // Construct a "Transport:" header.
+    char const* transportTypeStr;
+    char const* modeStr = streamOutgoing ? ";mode=receive" : "";
+    // Note: I think the above is nonstandard, but DSS wants it this way
+    char const* portTypeStr;
+    portNumBits rtpNumber, rtcpNumber;
+    if (streamUsingTCP) { // streaming over the RTSP connection
+      transportTypeStr = "/TCP;unicast";
+      portTypeStr = ";interleaved";
+      rtpNumber = fTCPStreamIdCount++;
+      rtcpNumber = fTCPStreamIdCount++;
+    } else { // normal RTP streaming
+      unsigned connectionAddress = subsession.connectionEndpointAddress();
+      Boolean requestMulticastStreaming
+	= IsMulticastAddress(connectionAddress) || (connectionAddress == 0 && forceMulticastOnUnspecified);
+      transportTypeStr = requestMulticastStreaming ? ";multicast" : ";unicast";
+      portTypeStr = ";client_port";
+      rtpNumber = subsession.clientPortNum();
+      if (rtpNumber == 0) {
+	envir().setResultMsg("Client port number unknown\n");
+	delete[] cmdURL;
+	return False;
+      }
+      rtcpNumber = rtpNumber + 1;
+    }
+    unsigned transportSize = strlen(transportFmt)
+      + strlen(transportTypeStr) + strlen(modeStr) + strlen(portTypeStr) + 2*5 /* max port len */;
+    char* transportStr = new char[transportSize];
+    sprintf(transportStr, transportFmt,
+	    transportTypeStr, modeStr, portTypeStr, rtpNumber, rtcpNumber);
+    
+    // When sending more than one "SETUP" request, include a "Session:" header in the 2nd and later commands:
+    char* sessionStr = createSessionString(fLastSessionId);
+    
+    // The "Transport:" and "Session:" (if present) headers make up the 'extra headers':
+    extraHeaders = new char[transportSize + strlen(sessionStr)];
+    extraHeadersWereAllocated = True;
+    sprintf(extraHeaders, "%s%s", transportStr, sessionStr);
+    delete[] transportStr; delete[] sessionStr;
+  } else if (strcmp(request->commandName(), "GET") == 0 || strcmp(request->commandName(), "POST") == 0) {
+    // We will be sending a HTTP (not a RTSP) request.
+    // Begin by re-parsing our RTSP URL, just to get the stream name, which we'll use as our 'cmdURL' in the subsequent request:
+    char* username;
+    char* password;
+    NetAddress destAddress;
+    portNumBits urlPortNum;
+    if (!parseRTSPURL(envir(), fBaseURL, username, password, destAddress, urlPortNum, (char const**)&cmdURL)) return False;
+    if (cmdURL[0] == '\0') cmdURL = (char*)"/";
+    delete[] username;
+    delete[] password;
+    
+    protocolStr = "HTTP/1.1";
+    
+    if (strcmp(request->commandName(), "GET") == 0) {
+      // Create a 'session cookie' string, using MD5:
+      struct {
+	struct timeval timestamp;
+	unsigned counter;
+      } seedData;
+      gettimeofday(&seedData.timestamp, NULL);
+      seedData.counter = ++fSessionCookieCounter;
+      our_MD5Data((unsigned char*)(&seedData), sizeof seedData, fSessionCookie);
+      // DSS seems to require that the 'session cookie' string be 22 bytes long:
+      fSessionCookie[23] = '\0';
+      
+      char const* const extraHeadersFmt =
+	"x-sessioncookie: %s\r\n"
+	"Accept: application/x-rtsp-tunnelled\r\n"
+	"Pragma: no-cache\r\n"
+	"Cache-Control: no-cache\r\n";
+      unsigned extraHeadersSize = strlen(extraHeadersFmt)
+	+ strlen(fSessionCookie);
+      extraHeaders = new char[extraHeadersSize];
+      extraHeadersWereAllocated = True;
+      sprintf(extraHeaders, extraHeadersFmt,
+	      fSessionCookie);
+    } else { // "POST"
+      char const* const extraHeadersFmt =
+	"x-sessioncookie: %s\r\n"
+	"Content-Type: application/x-rtsp-tunnelled\r\n"
+	"Pragma: no-cache\r\n"
+	"Cache-Control: no-cache\r\n"
+	"Content-Length: 32767\r\n"
+	"Expires: Sun, 9 Jan 1972 00:00:00 GMT\r\n";
+      unsigned extraHeadersSize = strlen(extraHeadersFmt)
+	+ strlen(fSessionCookie);
+      extraHeaders = new char[extraHeadersSize];
+      extraHeadersWereAllocated = True;
+      sprintf(extraHeaders, extraHeadersFmt,
+	      fSessionCookie);
+    }
+  } else { // "PLAY", "PAUSE", "TEARDOWN", "RECORD", "SET_PARAMETER", "GET_PARAMETER"
+    // First, make sure that we have a RTSP session in progress
+    if (fLastSessionId == NULL) {
+      envir().setResultMsg("No RTSP session is currently in progress\n");
+      return False;
+    }
+    
+    char const* sessionId;
+    float originalScale;
+    if (request->session() != NULL) {
+      // Session-level operation
+      cmdURL = (char*)sessionURL(*request->session());
+      
+      sessionId = fLastSessionId;
+      originalScale = request->session()->scale();
+    } else {
+      // Media-level operation
+      char const *prefix, *separator, *suffix;
+      constructSubsessionURL(*request->subsession(), prefix, separator, suffix);
+      cmdURL = new char[strlen(prefix) + strlen(separator) + strlen(suffix) + 1];
+      cmdURLWasAllocated = True;
+      sprintf(cmdURL, "%s%s%s", prefix, separator, suffix);
+      
+      sessionId = request->subsession()->sessionId();
+      originalScale = request->subsession()->scale();
+    }
+    
+    if (strcmp(request->commandName(), "PLAY") == 0) {
+      // Create "Session:", "Scale:", and "Range:" headers; these make up the 'extra headers':
+      char* sessionStr = createSessionString(sessionId);
+      char* scaleStr = createScaleString(request->scale(), originalScale);
+      char* rangeStr = createRangeString(request->start(), request->end(), request->absStartTime(), request->absEndTime());
+      extraHeaders = new char[strlen(sessionStr) + strlen(scaleStr) + strlen(rangeStr) + 1];
+      extraHeadersWereAllocated = True;
+      sprintf(extraHeaders, "%s%s%s", sessionStr, scaleStr, rangeStr);
+      delete[] sessionStr; delete[] scaleStr; delete[] rangeStr;
+    } else {
+      // Create a "Session:" header; this makes up our 'extra headers':
+      extraHeaders = createSessionString(sessionId);
+      extraHeadersWereAllocated = True;
+    }
+  }
+
+  return True;
+}
+
+Boolean RTSPClient::isRTSPClient() const {
+  return True;
+}
+
+void RTSPClient::resetTCPSockets() {
+  if (fInputSocketNum >= 0) {
+    envir().taskScheduler().disableBackgroundHandling(fInputSocketNum);
+    ::closeSocket(fInputSocketNum);
+    if (fOutputSocketNum != fInputSocketNum) {
+      envir().taskScheduler().disableBackgroundHandling(fOutputSocketNum);
+      ::closeSocket(fOutputSocketNum);
+    }
+  }
+  fInputSocketNum = fOutputSocketNum = -1;
+}
+
+void RTSPClient::resetResponseBuffer() {
+  fResponseBytesAlreadySeen = 0;
+  fResponseBufferBytesLeft = responseBufferSize;
+}
+
+int RTSPClient::openConnection() {
+  do {
+    // Set up a connection to the server.  Begin by parsing the URL:
+    
+    char* username;
+    char* password;
+    NetAddress destAddress;
+    portNumBits urlPortNum;
+    char const* urlSuffix;
+    if (!parseRTSPURL(envir(), fBaseURL, username, password, destAddress, urlPortNum, &urlSuffix)) break;
+    portNumBits destPortNum = fTunnelOverHTTPPortNum == 0 ? urlPortNum : fTunnelOverHTTPPortNum;
+    if (username != NULL || password != NULL) {
+      fCurrentAuthenticator.setUsernameAndPassword(username, password);
+      delete[] username;
+      delete[] password;
+    }
+    
+    // We don't yet have a TCP socket (or we used to have one, but it got closed).  Set it up now.
+    fInputSocketNum = fOutputSocketNum = setupStreamSocket(envir(), 0);
+    if (fInputSocketNum < 0) break;
+    ignoreSigPipeOnSocket(fInputSocketNum); // so that servers on the same host that get killed don't also kill us
+      
+    // Connect to the remote endpoint:
+    fServerAddress = *(netAddressBits*)(destAddress.data());
+    int connectResult = connectToServer(fInputSocketNum, destPortNum);
+    if (connectResult < 0) break;
+    else if (connectResult > 0) {
+      // The connection succeeded.  Arrange to handle responses to requests sent on it:
+      envir().taskScheduler().setBackgroundHandling(fInputSocketNum, SOCKET_READABLE|SOCKET_EXCEPTION,
+						    (TaskScheduler::BackgroundHandlerProc*)&incomingDataHandler, this);
+    }
+    return connectResult;
+  } while (0);
+  
+  resetTCPSockets();
+  return -1;
+}
+
+int RTSPClient::connectToServer(int socketNum, portNumBits remotePortNum) {
+  MAKE_SOCKADDR_IN(remoteName, fServerAddress, htons(remotePortNum));
+  if (fVerbosityLevel >= 1) {
+    envir() << "Opening connection to " << AddressString(remoteName).val() << ", port " << remotePortNum << "...\n";
+  }
+  if (connect(socketNum, (struct sockaddr*) &remoteName, sizeof remoteName) != 0) {
+    int const err = envir().getErrno();
+    if (err == EINPROGRESS || err == EWOULDBLOCK) {
+      // The connection is pending; we'll need to handle it later.  Wait for our socket to be 'writable', or have an exception.
+      envir().taskScheduler().setBackgroundHandling(socketNum, SOCKET_WRITABLE|SOCKET_EXCEPTION,
+						    (TaskScheduler::BackgroundHandlerProc*)&connectionHandler, this);
+      return 0;
+    }
+    envir().setResultErrMsg("connect() failed: ");
+    if (fVerbosityLevel >= 1) envir() << "..." << envir().getResultMsg() << "\n";
+    return -1;
+  }
+  if (fVerbosityLevel >= 1) envir() << "...local connection opened\n";
+
+  return 1;
+}
+
+char* RTSPClient::createAuthenticatorString(char const* cmd, char const* url) {
+  Authenticator& auth = fCurrentAuthenticator; // alias, for brevity
+  if (auth.realm() != NULL && auth.username() != NULL && auth.password() != NULL) {
+    // We have a filled-in authenticator, so use it:
+    char* authenticatorStr;
+    if (auth.nonce() != NULL) { // Digest authentication
+      char const* const authFmt =
+	"Authorization: Digest username=\"%s\", realm=\"%s\", "
+	"nonce=\"%s\", uri=\"%s\", response=\"%s\"\r\n";
+      char const* response = auth.computeDigestResponse(cmd, url);
+      unsigned authBufSize = strlen(authFmt)
+	+ strlen(auth.username()) + strlen(auth.realm())
+	+ strlen(auth.nonce()) + strlen(url) + strlen(response);
+      authenticatorStr = new char[authBufSize];
+      sprintf(authenticatorStr, authFmt,
+	      auth.username(), auth.realm(),
+	      auth.nonce(), url, response);
+      auth.reclaimDigestResponse(response);
+    } else { // Basic authentication
+      char const* const authFmt = "Authorization: Basic %s\r\n";
+
+      unsigned usernamePasswordLength = strlen(auth.username()) + 1 + strlen(auth.password());
+      char* usernamePassword = new char[usernamePasswordLength+1];
+      sprintf(usernamePassword, "%s:%s", auth.username(), auth.password());
+
+      char* response = base64Encode(usernamePassword, usernamePasswordLength);
+      unsigned const authBufSize = strlen(authFmt) + strlen(response) + 1;
+      authenticatorStr = new char[authBufSize];
+      sprintf(authenticatorStr, authFmt, response);
+      delete[] response; delete[] usernamePassword;
+    }
+
+    return authenticatorStr;
+  }
+
+  // We don't have a (filled-in) authenticator.
+  return strDup("");
+}
+
 void RTSPClient::handleRequestError(RequestRecord* request) {
   int resultCode = -envir().getErrno();
   if (resultCode == 0) {
@@ -876,7 +913,7 @@ Boolean RTSPClient::checkForHeader(char const* line, char const* headerName, uns
   // The line begins with the desired header name.  Trim off any whitespace, and return the header parameters:
   unsigned paramIndex = headerNameLength;
   while (line[paramIndex] != '\0' && (line[paramIndex] == ' ' || line[paramIndex] == '\t')) ++paramIndex;
-  if (&line[paramIndex] == '\0') return False; // the header is assumed to be bad if it has no parameters
+  if (line[paramIndex] == '\0') return False; // the header is assumed to be bad if it has no parameters
 
   headerParams = &line[paramIndex];
   return True;
@@ -889,6 +926,7 @@ Boolean RTSPClient::parseTransportParams(char const* paramsStr,
   serverAddressStr = NULL;
   serverPortNum = 0;
   rtpChannelId = rtcpChannelId = 0xFF;
+  if (paramsStr == NULL) return False;  
 
   char* foundServerAddressStr = NULL;
   Boolean foundServerPortNum = False;
@@ -972,9 +1010,12 @@ Boolean RTSPClient::parseRTPInfoParams(char const*& paramsStr, u_int16_t& seqNum
   // "paramsStr" now consists of a ';'-separated list of parameters, ending with ',' or '\0'.
   char* field = strDupSize(paramsStr);
 
+  Boolean sawSeq = False, sawRtptime = False;
   while (sscanf(paramsStr, "%[^;,]", field) == 1) {
-    if (sscanf(field, "seq=%hu", &seqNum) == 1 ||
-	sscanf(field, "rtptime=%u", &timestamp) == 1) {
+    if (sscanf(field, "seq=%hu", &seqNum) == 1) {
+      sawSeq = True;
+    } else if (sscanf(field, "rtptime=%u", &timestamp) == 1) {
+      sawRtptime = True;
     }
 
     paramsStr += strlen(field);
@@ -984,7 +1025,8 @@ Boolean RTSPClient::parseRTPInfoParams(char const*& paramsStr, u_int16_t& seqNum
   }
 
   delete[] field;
-  return True;
+  // For the "RTP-Info:" parameters to be useful to us, we need to have seen both the "seq=" and "rtptime=" parameters:
+  return sawSeq && sawRtptime;
 }
 
 Boolean RTSPClient::handleSETUPResponse(MediaSubsession& subsession, char const* sessionParamsStr, char const* transportParamsStr,
@@ -1025,11 +1067,12 @@ Boolean RTSPClient::handleSETUPResponse(MediaSubsession& subsession, char const*
       // Tell the subsession to receive RTP (and send/receive RTCP) over the RTSP stream:
       if (subsession.rtpSource() != NULL) {
 	subsession.rtpSource()->setStreamSocket(fInputSocketNum, subsession.rtpChannelId);
-	subsession.rtpSource()->setServerRequestAlternativeByteHandler(fInputSocketNum, handleAlternativeRequestByte, this);
+	  // So that we continue to receive & handle RTSP commands and responses from the server
 	subsession.rtpSource()->enableRTCPReports() = False;
 	  // To avoid confusing the server (which won't start handling RTP/RTCP-over-TCP until "PLAY"), don't send RTCP "RR"s yet
       }
       if (subsession.rtcpInstance() != NULL) subsession.rtcpInstance()->setStreamSocket(fInputSocketNum, subsession.rtcpChannelId);
+      RTPInterface::setServerRequestAlternativeByteHandler(envir(), fInputSocketNum, handleAlternativeRequestByte, this);
     } else {
       // Normal case.
       // Set the RTP and RTCP sockets' destination address and port from the information in the SETUP response (if present):
@@ -1038,15 +1081,15 @@ Boolean RTSPClient::handleSETUPResponse(MediaSubsession& subsession, char const*
       subsession.setDestinations(destAddress);
 
       // Hack: To increase the likelihood of UDP packets from the server reaching us, if we're behind a NAT, send a few 'dummy'
-      // UDP packets to the server now.  (We do this only for RTP, not RTCP, because for RTCP our regular RTCP "RR" packets will
-      // have the same effect.)                                                                                                     
-      if (subsession.rtpSource() != NULL) {
-        Groupsock* gs = subsession.rtpSource()->RTPgs();
-        if (gs != NULL) {
-          u_int32_t dummy = 0xFEEDFACE;
-          unsigned const numDummyPackets = 2;
-          for (unsigned i = 0; i < numDummyPackets; ++i) gs->output(envir(), 255, (unsigned char*)&dummy, sizeof dummy);
-	}
+      // UDP packets to the server now.  (We do this on both our RTP port and our RTCP port.)
+      Groupsock* gs1 = NULL; Groupsock* gs2 = NULL;
+      if (subsession.rtpSource() != NULL) gs1 = subsession.rtpSource()->RTPgs();
+      if (subsession.rtcpInstance() != NULL) gs2 = subsession.rtcpInstance()->RTCPgs();
+      u_int32_t const dummy = 0xFEEDFACE;
+      unsigned const numDummyPackets = 2;
+      for (unsigned i = 0; i < numDummyPackets; ++i) {
+	if (gs1 != NULL) gs1->output(envir(), 255, (unsigned char*)&dummy, sizeof dummy);
+	if (gs2 != NULL) gs2->output(envir(), 255, (unsigned char*)&dummy, sizeof dummy);
       }
     }
 
@@ -1122,21 +1165,18 @@ Boolean RTSPClient::handleTEARDOWNResponse(MediaSession& /*session*/, MediaSubse
 
 Boolean RTSPClient::handleGET_PARAMETERResponse(char const* parameterName, char*& resultValueString) {
   do {
-    // If "parameterName" is non-empty, it should be (possibly followed by ':' and whitespace) at the start of the result string:
+    // If "parameterName" is non-empty, it may be (possibly followed by ':' and whitespace) at the start of the result string:
     if (parameterName != NULL && parameterName[0] != '\0') {
       if (parameterName[1] == '\0') break; // sanity check; there should have been \r\n at the end of "parameterName"
 
       unsigned parameterNameLen = strlen(parameterName);
       // ASSERT: parameterNameLen >= 2;
       parameterNameLen -= 2; // because of the trailing \r\n
-      if (_strncasecmp(resultValueString, parameterName, parameterNameLen) != 0) {
-	// The parameter name wasn't in the output, so just return an empty string:
-	resultValueString[0] = '\0';
-	return True;
+      if (_strncasecmp(resultValueString, parameterName, parameterNameLen) == 0) {
+	resultValueString += parameterNameLen;
+	if (resultValueString[0] == ':') ++resultValueString;
+	while (resultValueString[0] == ' ' || resultValueString[0] == '\t') ++resultValueString;
       }
-      resultValueString += parameterNameLen;
-      if (resultValueString[0] == ':') ++resultValueString;
-      while (resultValueString[0] == ' ' || resultValueString[0] == '\t') ++resultValueString;
     }
 
     // The rest of "resultValueStr" should be our desired result, but first trim off any \r and/or \n characters at the end:
@@ -1268,6 +1308,7 @@ void RTSPClient::responseHandlerForHTTP_GET(RTSPClient* rtspClient, int response
 void RTSPClient::responseHandlerForHTTP_GET1(int responseCode, char* responseString) {
   RequestRecord* request;
   do {
+    delete[] responseString; // we don't need it (but are responsible for deleting it)
     if (responseCode != 0) break; // The HTTP "GET" failed.
 
     // Having successfully set up (using the HTTP "GET" command) the server->client link, set up a second TCP connection
@@ -1548,7 +1589,7 @@ void RTSPClient::handleResponseBytes(int newBytesRead) {
       }
       
       // If we saw a "Content-Length:" header, then make sure that we have the amount of data that it specified:
-      unsigned bodyOffset = nextLineStart - headerDataCopy;
+      unsigned bodyOffset = nextLineStart == NULL ? fResponseBytesAlreadySeen : nextLineStart - headerDataCopy;
       bodyStart = &fResponseBuffer[bodyOffset];
       numBodyBytes = fResponseBytesAlreadySeen - bodyOffset;
       if (contentLength > numBodyBytes) {
@@ -1756,325 +1797,47 @@ RTSPClient::RequestRecord* RTSPClient::RequestQueue::findByCSeq(unsigned cseq) {
 }
 
 
-#ifdef RTSPCLIENT_SYNCHRONOUS_INTERFACE
-// Implementation of the old (synchronous) "RTSPClient" interface, using the new (asynchronous) interface:
-RTSPClient* RTSPClient::createNew(UsageEnvironment& env,
-				  int verbosityLevel,
-				  char const* applicationName,
-				  portNumBits tunnelOverHTTPPortNum) {
-  return new RTSPClient(env, NULL,
-			verbosityLevel, applicationName, tunnelOverHTTPPortNum);
+////////// HandlerServerForREGISTERCommand implementation /////////
+
+HandlerServerForREGISTERCommand* HandlerServerForREGISTERCommand
+::createNew(UsageEnvironment& env, onRTSPClientCreationFunc* creationFunc, Port ourPort,
+	    UserAuthenticationDatabase* authDatabase, int verbosityLevel, char const* applicationName) {
+  int ourSocket = setUpOurSocket(env, ourPort);
+  if (ourSocket == -1) return NULL;
+
+  return new HandlerServerForREGISTERCommand(env, creationFunc, ourSocket, ourPort, authDatabase, verbosityLevel, applicationName);
 }
 
-char* RTSPClient::describeURL(char const* url, Authenticator* authenticator,
-			      Boolean allowKasennaProtocol, int timeout) {
-  // Sorry 'Kasenna', but the party's over.  You've had 6 years to make your servers compliant with the standard RTSP protocol.
-  // We're not going to support your non-standard hacked version of the protocol any more.  Starting now, the "allowKasennaProtocol"
-  // parameter is a noop (and eventually, when the synchronous interface goes away completely, then so will this parameter).
-
-  // First, check whether "url" contains a username:password to be used.  If so, handle this using "describeWithPassword()" instead:
-  char* username; char* password;
-  if (authenticator == NULL
-      && parseRTSPURLUsernamePassword(url, username, password)) {
-    char* result = describeWithPassword(url, username, password, allowKasennaProtocol, timeout);
-    delete[] username; delete[] password; // they were dynamically allocated
-    return result;
-  }
-
-  setBaseURL(url);
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;  // by default, unless:
-  if (timeout > 0) {
-    // Schedule a task to be called when the specified timeout interval expires.
-    // Note that we do this *before* attempting to send the RTSP command, in case this attempt fails immediately, calling the
-    // command response handler - because we want the response handler to unschedule any pending timeout handler.
-    fTimeoutTask = envir().taskScheduler().scheduleDelayedTask(timeout*1000000, timeoutHandlerForSyncInterface, this);
-  }
-  (void)sendDescribeCommand(responseHandlerForSyncInterface, authenticator);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  if (fResultCode == 0) return fResultString; // success
-  delete[] fResultString;
-  return NULL;
+HandlerServerForREGISTERCommand
+::HandlerServerForREGISTERCommand(UsageEnvironment& env, onRTSPClientCreationFunc* creationFunc, int ourSocket, Port ourPort,
+                                  UserAuthenticationDatabase* authDatabase, int verbosityLevel, char const* applicationName)
+  : RTSPServer(env, ourSocket, ourPort, authDatabase, 30/*small reclamationTestSeconds*/),
+    fCreationFunc(creationFunc), fVerbosityLevel(verbosityLevel), fApplicationName(strDup(applicationName)) {
 }
 
-char* RTSPClient::describeWithPassword(char const* url,
-				       char const* username, char const* password,
-				       Boolean allowKasennaProtocol, int timeout) {
-  Authenticator authenticator(username, password);
-  return describeURL(url, &authenticator, allowKasennaProtocol, timeout);
+HandlerServerForREGISTERCommand::~HandlerServerForREGISTERCommand() {
+  delete[] fApplicationName;
 }
 
-char* RTSPClient::sendOptionsCmd(char const* url,
-				 char* username, char* password,
-				 Authenticator* authenticator,
-				 int timeout) {
-  char* result = NULL;
-  Boolean haveAllocatedAuthenticator = False;
-  if (authenticator == NULL) {
-    // First, check whether "url" contains a username:password to be used
-    // (and no username,password pair was supplied separately):
-    if (username == NULL && password == NULL
-	&& parseRTSPURLUsernamePassword(url, username, password)) {
-      Authenticator newAuthenticator(username,password);
-      result = sendOptionsCmd(url, username, password, &newAuthenticator, timeout);
-      delete[] username; delete[] password; // they were dynamically allocated
-      return result;
-    } else if (username != NULL && password != NULL) {
-      // Use the separately supplied username and password:
-      authenticator = new Authenticator(username,password);
-      haveAllocatedAuthenticator = True;
-      
-      result = sendOptionsCmd(url, username, password, authenticator, timeout);
-      if (result != NULL) { // We are already authorized
-	delete authenticator;
-	return result;
-      }
-
-      // The "realm" field should have been filled in:
-      if (authenticator->realm() == NULL) {
-	// We haven't been given enough information to try again, so fail:
-	delete authenticator;
-	return NULL;
-      }
-    }
-  }
-
-  setBaseURL(url);
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;  // by default, unless:
-  if (timeout > 0) {
-    // Schedule a task to be called when the specified timeout interval expires.
-    // Note that we do this *before* attempting to send the RTSP command, in case this attempt fails immediately, calling the
-    // command response handler - because we want the response handler to unschedule any pending timeout handler.
-    fTimeoutTask = envir().taskScheduler().scheduleDelayedTask(timeout*1000000, timeoutHandlerForSyncInterface, this);
-  }
-  (void)sendOptionsCommand(responseHandlerForSyncInterface, authenticator);
-  if (haveAllocatedAuthenticator) delete authenticator;
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  if (fResultCode == 0) return fResultString; // success
-  delete[] fResultString;
-  return NULL;
+RTSPClient* HandlerServerForREGISTERCommand
+::createNewRTSPClient(char const* rtspURL, int verbosityLevel, char const* applicationName, int socketNumToServer) {
+  // Default implementation: create a basic "RTSPClient":
+  return RTSPClient::createNew(envir(), rtspURL, verbosityLevel, applicationName, 0, socketNumToServer);
 }
 
-Boolean RTSPClient::announceSDPDescription(char const* url,
-					   char const* sdpDescription,
-					   Authenticator* authenticator,
-					   int timeout) {
-  setBaseURL(url);
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;  // by default, unless:
-  if (timeout > 0) {
-    // Schedule a task to be called when the specified timeout interval expires.
-    // Note that we do this *before* attempting to send the RTSP command, in case this attempt fails immediately, calling the
-    // command response handler - because we want the response handler to unschedule any pending timeout handler.
-    fTimeoutTask = envir().taskScheduler().scheduleDelayedTask(timeout*1000000, timeoutHandlerForSyncInterface, this);
-  }
-  (void)sendAnnounceCommand(sdpDescription, responseHandlerForSyncInterface, authenticator);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
+char const* HandlerServerForREGISTERCommand::allowedCommandNames() {
+  return "OPTIONS, REGISTER";
 }
 
-Boolean RTSPClient
-::announceWithPassword(char const* url, char const* sdpDescription,
-		       char const* username, char const* password, int timeout) {
-  Authenticator authenticator(username,password);
-  return announceSDPDescription(url, sdpDescription, &authenticator, timeout);
+Boolean HandlerServerForREGISTERCommand::weImplementREGISTER(char const* proxyURLSuffix, char*& responseStr) {
+  responseStr = NULL;
+  return True;
 }
 
-Boolean RTSPClient::setupMediaSubsession(MediaSubsession& subsession,
-					 Boolean streamOutgoing,
-					 Boolean streamUsingTCP,
-					 Boolean forceMulticastOnUnspecified) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendSetupCommand(subsession, responseHandlerForSyncInterface, streamOutgoing, streamUsingTCP, forceMulticastOnUnspecified);
+void HandlerServerForREGISTERCommand::implementCmd_REGISTER(char const* url, char const* urlSuffix, int socketToRemoteServer,
+							    Boolean deliverViaTCP, char const* /*proxyURLSuffix*/) {
+  // Create a new "RTSPClient" object, and call our 'creation function' with it:
+  RTSPClient* newRTSPClient = createNewRTSPClient(url, fVerbosityLevel, fApplicationName, socketToRemoteServer);
 
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
+  if (fCreationFunc != NULL) (*fCreationFunc)(newRTSPClient, deliverViaTCP);
 }
-
-Boolean RTSPClient::playMediaSession(MediaSession& session,
-				     double start, double end, float scale) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendPlayCommand(session, responseHandlerForSyncInterface, start, end, scale);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::playMediaSubsession(MediaSubsession& subsession,
-					double start, double end, float scale,
-					Boolean /*hackForDSS*/) {
-  // NOTE: The "hackForDSS" flag is no longer supported.  (However, we will consider resupporting it
-  // if we get reports that it is still needed.)
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendPlayCommand(subsession, responseHandlerForSyncInterface, start, end, scale);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::pauseMediaSession(MediaSession& session) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendPauseCommand(session, responseHandlerForSyncInterface);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::pauseMediaSubsession(MediaSubsession& subsession) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendPauseCommand(subsession, responseHandlerForSyncInterface);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::recordMediaSubsession(MediaSubsession& subsession) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendRecordCommand(subsession, responseHandlerForSyncInterface);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::setMediaSessionParameter(MediaSession& session,
-					     char const* parameterName,
-					     char const* parameterValue) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendSetParameterCommand(session, responseHandlerForSyncInterface, parameterName, parameterValue);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  delete[] fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::getMediaSessionParameter(MediaSession& session,
-					     char const* parameterName,
-					     char*& parameterValue) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendGetParameterCommand(session, responseHandlerForSyncInterface, parameterName);
-
-  // Now block (but handling events) until we get a response (or a timeout):
-  envir().taskScheduler().doEventLoop(&fWatchVariableForSyncInterface);
-  parameterValue = fResultString;
-  return fResultCode == 0;
-}
-
-Boolean RTSPClient::teardownMediaSession(MediaSession& session) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendTeardownCommand(session, NULL);
-  return True; // we don't wait for a response to the "TEARDOWN"
-}
-
-Boolean RTSPClient::teardownMediaSubsession(MediaSubsession& subsession) {
-  fWatchVariableForSyncInterface = 0;
-  fTimeoutTask = NULL;
-  (void)sendTeardownCommand(subsession, NULL);
-  return True; // we don't wait for a response to the "TEARDOWN"
-}
-
-Boolean RTSPClient::parseRTSPURLUsernamePassword(char const* url,
-						 char*& username,
-						 char*& password) {
-  username = password = NULL; // by default
-  do {
-    // Parse the URL as "rtsp://<username>[:<password>]@<whatever>"
-    char const* prefix = "rtsp://";
-    unsigned const prefixLength = 7;
-    if (_strncasecmp(url, prefix, prefixLength) != 0) break;
-
-    // Look for the ':' and '@':
-    unsigned usernameIndex = prefixLength;
-    unsigned colonIndex = 0, atIndex = 0;
-    for (unsigned i = usernameIndex; url[i] != '\0' && url[i] != '/'; ++i) {
-      if (url[i] == ':' && colonIndex == 0) {
-	colonIndex = i;
-      } else if (url[i] == '@') {
-	atIndex = i;
-	break; // we're done
-      }
-    }
-    if (atIndex == 0) break; // no '@' found
-
-    char* urlCopy = strDup(url);
-    urlCopy[atIndex] = '\0';
-    if (colonIndex > 0) {
-      urlCopy[colonIndex] = '\0';
-      password = strDup(&urlCopy[colonIndex+1]);
-    } else {
-      password = strDup("");
-    }
-    username = strDup(&urlCopy[usernameIndex]);
-    delete[] urlCopy;
-
-    return True;
-  } while (0);
-
-  return False;
-}
-
-void RTSPClient::responseHandlerForSyncInterface(RTSPClient* rtspClient, int responseCode, char* responseString) {
-  if (rtspClient != NULL) rtspClient->responseHandlerForSyncInterface1(responseCode, responseString);
-}
-
-void RTSPClient::responseHandlerForSyncInterface1(int responseCode, char* responseString) {
-  // If we have a 'timeout task' pending, then unschedule it:
-  if (fTimeoutTask != NULL) envir().taskScheduler().unscheduleDelayedTask(fTimeoutTask);
-
-  // Set result values:
-  fResultCode = responseCode;
-  fResultString = responseString;
-
-  // Signal a break from the event loop (thereby returning from the blocking command):
-  fWatchVariableForSyncInterface = ~0;
-}
-
-void RTSPClient::timeoutHandlerForSyncInterface(void* rtspClient) {
-  if (rtspClient != NULL) ((RTSPClient*)rtspClient)->timeoutHandlerForSyncInterface1();
-}
-
-void RTSPClient::timeoutHandlerForSyncInterface1() {
-  // A RTSP command has timed out, so we should have a queued request record.  Disable it by setting its response handler to NULL.
-  // (Because this is a synchronous interface, there should be exactly one pending response handler - for "fCSeq".)
-  // all of them.)
-  changeResponseHandler(fCSeq, NULL);
-  fTimeoutTask = NULL;
-
-  // Fill in 'negative' return values:
-  fResultCode = ~0;
-  fResultString = NULL;
-
-  // Signal a break from the event loop (thereby returning from the blocking command):
-  fWatchVariableForSyncInterface = ~0;
-}
-
-#endif

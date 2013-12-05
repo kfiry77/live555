@@ -48,8 +48,6 @@ public:
 				       Boolean isSSM = False,
 				       char const* miscSDPLines = NULL);
 
-  virtual ~ServerMediaSession();
-
   static Boolean lookupByName(UsageEnvironment& env,
                               char const* mediumName,
                               ServerMediaSession*& resultSession);
@@ -84,6 +82,8 @@ protected:
 		     char const* info, char const* description,
 		     Boolean isSSM, char const* miscSDPLines);
   // called only by "createNew()"
+
+  virtual ~ServerMediaSession();
 
 private: // redefined virtual functions
   virtual Boolean isServerMediaSession() const;
@@ -123,8 +123,6 @@ private:
 
 class ServerMediaSubsession: public Medium {
 public:
-  virtual ~ServerMediaSubsession();
-
   unsigned trackNumber() const { return fTrackNumber; }
   char const* trackId();
   virtual char const* sdpLines() = 0;
@@ -159,7 +157,10 @@ public:
      // "absStart" should be a string of the form "YYYYMMDDTHHMMSSZ" or "YYYYMMDDTHHMMSS.<frac>Z".
      // "absEnd" should be either NULL (for no end time), or a string of the same form as "absStart".
      // These strings may be modified in-place, or can be reassigned to a newly-allocated value (after delete[]ing the original).
+  virtual void nullSeekStream(unsigned clientSessionId, void* streamToken);
+     // Called whenever we're handling a "PLAY" command without a specified start time.
   virtual void setStreamScale(unsigned clientSessionId, void* streamToken, float scale);
+  virtual float getCurrentNPT(void* streamToken);
   virtual FramedSource* getStreamSource(void* streamToken);
   virtual void deleteStream(unsigned clientSessionId, void*& streamToken);
 
@@ -177,6 +178,7 @@ public:
 
 protected: // we're a virtual base class
   ServerMediaSubsession(UsageEnvironment& env);
+  virtual ~ServerMediaSubsession();
 
   char const* rangeSDPLine() const;
       // returns a string to be delete[]d

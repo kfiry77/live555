@@ -22,6 +22,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include "Locale.hh"
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h> // for "isxdigit()
 #include <time.h> // for "strftime()" and "gmtime()"
 
 #if defined(__WIN32__) || defined(_WIN32) || defined(_QNX4)
@@ -29,6 +30,29 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <signal.h>
 #define USE_SIGNALS 1
 #endif
+
+static void decodeURL(char* url) {
+  // Replace (in place) any %<hex><hex> sequences with the appropriate 8-bit character.
+  char* cursor = url;
+  while (*cursor) {
+    if ((cursor[0] == '%') &&
+	cursor[1] && isxdigit(cursor[1]) &&
+	cursor[2] && isxdigit(cursor[2])) {
+      // We saw a % followed by 2 hex digits, so we copy the literal hex value into the URL, then advance the cursor past it:
+      char hex[3];
+      hex[0] = cursor[1];
+      hex[1] = cursor[2];
+      hex[2] = '\0';
+      *url++ = (char)strtol(hex, NULL, 16);
+      cursor += 3;
+    } else {
+      // Common case: This is a normal character or a bogus % expression, so just copy it
+      *url++ = *cursor++;
+    }
+  }
+  
+  *url = '\0';
+}
 
 Boolean parseRTSPRequestString(char const* reqStr,
 			       unsigned reqStrSize,
@@ -51,7 +75,7 @@ Boolean parseRTSPRequestString(char const* reqStr,
   for (i = 0; i < resultCmdNameMaxSize-1 && i < reqStrSize; ++i) {
     char c = reqStr[i];
     if (c == ' ' || c == '\t') {
-      parseSucceeded = True;
+      parseSucceeded = i>0; // There must be at least one character in the command name
       break;
     }
 
@@ -100,7 +124,7 @@ Boolean parseRTSPRequestString(char const* reqStr,
       // The URL suffix comes from [k1+1,k]
       // Copy "resultURLSuffix":
       unsigned n = 0, k2 = k1+1;
-      if (i <= k) { // There's a slash after "host" or "host:port"
+      if (k2 <= k) {
         if (k - k1 + 1 > resultURLSuffixMaxSize) return False; // there's no room
         while (k2 <= k) resultURLSuffix[n++] = reqStr[k2++];
       }
@@ -108,12 +132,13 @@ Boolean parseRTSPRequestString(char const* reqStr,
 
       // The URL 'pre-suffix' comes from [i+1,k1-1]
       // Copy "resultURLPreSuffix":
-      n = 0; k2 = i + 1;
-      if (i <= k) { // There's a slash after "host" or "host:port"
+      n = 0; k2 = i+1;
+      if (k2+1 <= k1) {
         if (k1 - i > resultURLPreSuffixMaxSize) return False; // there's no room
-        while (k2 <= k1 - 1) resultURLPreSuffix[n++] = reqStr[k2++];
+        while (k2 <= k1-1) resultURLPreSuffix[n++] = reqStr[k2++];
       }
       resultURLPreSuffix[n] = '\0';
+      decodeURL(resultURLPreSuffix);
 
       i = k + 7; // to go past " RTSP/"
       parseSucceeded = True;
@@ -241,6 +266,62 @@ Boolean parseRangeHeader(char const* buf, double& rangeStart, double& rangeEnd, 
   char const* fields = buf + 7;
   while (*fields == ' ') ++fields;
   return parseRangeParam(fields, rangeStart, rangeEnd, absStartTime, absEndTime);
+}
+
+Boolean parseScaleHeader(char const* buf, float& scale) {
+  // Initialize the result parameter to a default value:
+  scale = 1.0;
+
+  // First, find "Scale:"
+  while (1) {
+    if (*buf == '\0') return False; // not found
+    if (_strncasecmp(buf, "Scale:", 6) == 0) break;
+    ++buf;
+  }
+
+  // Then, run through each of the fields, looking for ones we handle:
+  char const* fields = buf + 6;
+  while (*fields == ' ') ++fields;
+  float sc;
+  if (sscanf(fields, "%f", &sc) == 1) {
+    scale = sc;
+  } else {
+    return False; // The header is malformed
+  }
+
+  return True;
+}
+
+// Used to implement "RTSPOptionIsSupported()":
+static Boolean isSeparator(char c) { return c == ' ' || c == ',' || c == ';' || c == ':'; }
+
+Boolean RTSPOptionIsSupported(char const* commandName, char const* optionsResponseString) {
+  do {
+    if (commandName == NULL || optionsResponseString == NULL) break;
+
+    unsigned const commandNameLen = strlen(commandName);
+    if (commandNameLen == 0) break;
+
+    // "optionsResponseString" is assumed to be a list of command names, separated by " " and/or ",", ";", or ":"
+    // Scan through these, looking for "commandName".
+    while (1) {
+      // Skip over separators:
+      while (*optionsResponseString != '\0' && isSeparator(*optionsResponseString)) ++optionsResponseString;
+      if (*optionsResponseString == '\0') break;
+
+      // At this point, "optionsResponseString" begins with a command name (with perhaps a separator afterwads).
+      if (strncmp(commandName, optionsResponseString, commandNameLen) == 0) {
+	// We have at least a partial match here.
+	optionsResponseString += commandNameLen;
+	if (*optionsResponseString == '\0' || isSeparator(*optionsResponseString)) return True;
+      }
+
+      // No match.  Skip over the rest of the command name:
+      while (*optionsResponseString != '\0' && !isSeparator(*optionsResponseString)) ++optionsResponseString;
+    }
+  } while (0);
+
+  return False;
 }
 
 char const* dateHeader() {

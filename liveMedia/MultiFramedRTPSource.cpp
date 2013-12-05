@@ -85,7 +85,6 @@ void MultiFramedRTPSource::reset() {
 }
 
 MultiFramedRTPSource::~MultiFramedRTPSource() {
-  fRTPInterface.stopNetworkReading();
   delete fReorderingBuffer;
 }
 
@@ -105,6 +104,7 @@ Boolean MultiFramedRTPSource
 }
 
 void MultiFramedRTPSource::doStopGettingFrames() {
+  envir().taskScheduler().unscheduleDelayedTask(nextTask());
   fRTPInterface.stopNetworkReading();
   fReorderingBuffer->reset();
   reset();
@@ -236,6 +236,7 @@ void MultiFramedRTPSource::networkReadHandler1() {
       if (bPacket->bytesAvailable() == 0) {
 	envir() << "MultiFramedRTPSource error: Hit limit when reading incoming packet over TCP. Increase \"MAX_PACKET_SIZE\"\n";
       }
+      fPacketReadInProgress = NULL;
       break;
     }
     if (packetReadWasIncomplete) {
