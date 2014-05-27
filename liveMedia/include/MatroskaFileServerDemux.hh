@@ -54,7 +54,6 @@ public:
   MatroskaFile* ourMatroskaFile() { return fOurMatroskaFile; }
   char const* fileName() const { return fFileName; }
   float fileDuration() const { return fOurMatroskaFile->fileDuration(); }
-  MatroskaTrack* lookup(unsigned trackNumber) { return fOurMatroskaFile->lookup(trackNumber); } // shortcut
 
   FramedSource* newDemuxedTrack(unsigned clientSessionId, unsigned trackNumber);
     // Used by the "ServerMediaSubsession" objects to implement their "createNewStreamSource()" virtual function.

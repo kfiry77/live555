@@ -73,10 +73,7 @@ H264or5VideoStreamFramer
     fHNumber(hNumber),
     fLastSeenVPS(NULL), fLastSeenVPSSize(0),
     fLastSeenSPS(NULL), fLastSeenSPSSize(0),
-    fLastSeenPPS(NULL), fLastSeenPPSSize(0),
-    fProfileLevelId(0) {
-  for (unsigned i = 0; i < 12; ++i) fProfileTierLevelHeaderBytes[i] = 0;
-
+    fLastSeenPPS(NULL), fLastSeenPPSSize(0) {
   fParser = createParser
     ? new H264or5VideoStreamParser(hNumber, this, inputSource, includeStartCodeInOutput)
     : NULL;
@@ -99,16 +96,6 @@ void H264or5VideoStreamFramer::saveCopyOfVPS(u_int8_t* from, unsigned size) {
   memmove(fLastSeenVPS, from, size);
 
   fLastSeenVPSSize = size;
-
-  // We also make another copy - without 'emulation bytes', to extract parameters that we need:
-  u_int8_t vps[VPS_MAX_SIZE];
-  unsigned vpsSize
-    = removeH264or5EmulationBytes(vps, VPS_MAX_SIZE, fLastSeenVPS, fLastSeenVPSSize);
-
-  // Extract the first 12 'profile_tier_level' bytes:
-  if (vpsSize >= 6/*'profile_tier_level' offset*/ + 12/*num 'profile_tier_level' bytes*/) {
-    memmove(fProfileTierLevelHeaderBytes, &vps[6], 12);
-  }
 }
 
 #define SPS_MAX_SIZE 1000 // larger than the largest possible SPS (Sequence Parameter Set) NAL unit
@@ -120,22 +107,6 @@ void H264or5VideoStreamFramer::saveCopyOfSPS(u_int8_t* from, unsigned size) {
   memmove(fLastSeenSPS, from, size);
 
   fLastSeenSPSSize = size;
-
-  // We also make another copy - without 'emulation bytes', to extract parameters that we need:
-  u_int8_t sps[SPS_MAX_SIZE];
-  unsigned spsSize
-    = removeH264or5EmulationBytes(sps, SPS_MAX_SIZE, fLastSeenSPS, fLastSeenSPSSize);
-  if (fHNumber == 264) {
-    // Extract the first 3 bytes of the SPS (after the nal_unit_header byte) as 'profile_level_id'
-    if (spsSize >= 1/*'profile_level_id' offset within SPS*/ + 3/*num bytes needed*/) {
-      fProfileLevelId = (sps[1]<<16) | (sps[2]<<8) | sps[3];
-    }
-  } else { // 265
-    // Extract the first 12 'profile_tier_level' bytes:
-    if (spsSize >= 3/*'profile_tier_level' offset*/ + 12/*num 'profile_tier_level' bytes*/) {
-      memmove(fProfileTierLevelHeaderBytes, &sps[3], 12);
-    }
-  }
 }
 
 void H264or5VideoStreamFramer::saveCopyOfPPS(u_int8_t* from, unsigned size) {
@@ -674,12 +645,12 @@ void H264or5VideoStreamParser
     }
     unsigned num_short_term_ref_pic_sets = bv.get_expGolomb();
     DEBUG_PRINT(num_short_term_ref_pic_sets);
+    unsigned num_negative_pics = 0, prev_num_negative_pics = 0;
+    unsigned num_positive_pics = 0, prev_num_positive_pics = 0;
     for (i = 0; i < num_short_term_ref_pic_sets; ++i) {
       // short_term_ref_pic_set(i):
       DEBUG_TAB;
       DEBUG_PRINT(i);
-      unsigned num_negative_pics = 0;
-      unsigned num_positive_pics = 0;
       Boolean inter_ref_pic_set_prediction_flag = False;
       if (i != 0) {
 	inter_ref_pic_set_prediction_flag = bv.get1BitBoolean();
@@ -693,15 +664,18 @@ void H264or5VideoStreamParser
 	}
 	bv.skipBits(1); // delta_rps_sign
 	(void)bv.get_expGolomb(); // abs_delta_rps_minus1
-	for (unsigned j = 0; j < num_negative_pics+num_positive_pics; ++j) {
+	unsigned NumDeltaPocs = prev_num_negative_pics + prev_num_positive_pics; // correct???
+	for (unsigned j = 0; j < NumDeltaPocs; ++j) {
 	  DEBUG_PRINT(j);
 	  Boolean used_by_curr_pic_flag = bv.get1BitBoolean();
 	  DEBUG_PRINT(used_by_curr_pic_flag);
 	  if (!used_by_curr_pic_flag) bv.skipBits(1); // use_delta_flag[j]
 	}
       } else {
+	prev_num_negative_pics = num_negative_pics;
 	num_negative_pics = bv.get_expGolomb();
 	DEBUG_PRINT(num_negative_pics);
+	prev_num_positive_pics = num_positive_pics;
 	num_positive_pics = bv.get_expGolomb();
 	DEBUG_PRINT(num_positive_pics);
 	unsigned k;
