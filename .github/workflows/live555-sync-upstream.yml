@@ -24,9 +24,10 @@ jobs:
           fetch-depth: 0
           sparse-checkout: |
             /.github/workflows/live555-sync-upstream.yml
-            /release_history/
+            /.github/release_history/
           sparse-checkout-cone-mode: false
       - name: Import the latest verified release
+        working-directory: .github
         shell: bash
         run: |
           set -euo pipefail

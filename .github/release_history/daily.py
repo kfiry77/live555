@@ -5,13 +5,13 @@ from tempfile import TemporaryDirectory
 
 from .importer import IDENTITY, IMPORT_REF, TRAILER, _commit, tag_ref, tree_entries
 from .inventory import InventoryError, git
-from .snapshot import fingerprint
+from .snapshot import SYNC_PACKAGE, fingerprint
 from .upstream import latest_snapshot
 
 RELEASE_TAG = re.compile(r"refs/tags/live\.([0-9]{4}\.[0-9]{2}\.[0-9]{2})")
 GIT_TIMEOUT = 120
 WORKFLOW = b".github/workflows/live555-sync-upstream.yml"
-MODULE = re.compile(rb"release_history/[a-z_]+\.py")
+MODULE = re.compile(re.escape(SYNC_PACKAGE.encode("ascii")) + rb"/[a-z_]+\.py")
 
 
 def stage_import(repository, entry, files):
@@ -54,8 +54,6 @@ def stage_import(repository, entry, files):
     if release < latest:
         raise InventoryError(f"missing release live.{release} predates the import tip live.{latest}; cannot append")
 
-    if any(path == b"release_history" or path.startswith(b"release_history/") for path in files):
-        raise InventoryError("official snapshot uses the reserved release_history path")
     release_commit = _commit(repository, entry, files, parent, {oid for _, oid in source.values()})
 
     # Keep the release tag on the linear source-only history, and carry the workflow on import.

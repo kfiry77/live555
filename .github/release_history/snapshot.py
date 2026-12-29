@@ -16,6 +16,7 @@ VERSION_HEADER = b"liveMedia/include/liveMedia_version.hh"
 VERSION = re.compile(rb'(?m)^#define[ \t]+LIVEMEDIA_LIBRARY_VERSION_STRING[ \t]+"([^"]+)"')
 MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 MAX_MEMBERS = 8192
+SYNC_PACKAGE = ".github/release_history"
 
 
 def verify_version(files, entry):
@@ -85,11 +86,12 @@ def _preflight(archive, *, daily):
     if not any(not member.isdir() for member in members.values()):
         raise InventoryError("archive has no source files")
     for path, member in members.items():
-        if daily and path[0].lower() == ".github" and (
-            (len(path) > 1 and path[1].lower() == "workflows")
-            or (len(path) == 1 and member.issym())
-        ):
-            raise InventoryError(f"daily archive contains a GitHub workflow path: {member.name!r}")
+        if daily and path[0].lower() == ".github":
+            area = "/".join(path[:2]).lower()
+            if area == ".github/workflows" or (len(path) == 1 and not member.isdir()):
+                raise InventoryError(f"daily archive contains a GitHub workflow path: {member.name!r}")
+            if area == SYNC_PACKAGE:
+                raise InventoryError(f"daily archive contains a reserved sync tooling path: {member.name!r}")
         for depth in range(1, len(path)):
             parent = members.get(path[:depth])
             if parent is not None and not parent.isdir():
