@@ -1,0 +1,38 @@
+name: Sync official LIVE555 release
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: live555-upstream-import
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'kfiry77/live555' && github.ref == 'refs/heads/import'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          sparse-checkout: |
+            /.github/workflows/live555-sync-upstream.yml
+            /release_history/
+          sparse-checkout-cone-mode: false
+      - name: Import the latest verified release
+        shell: bash
+        run: |
+          set -euo pipefail
+          GIT_TERMINAL_PROMPT=0 python3 -m release_history sync-upstream \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Summarize failure
+        if: failure()
+        run: |
+          printf '\n**Result: failed.** See the step log for details.\n' >> "$GITHUB_STEP_SUMMARY"
