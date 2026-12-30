@@ -33,6 +33,7 @@ class BuildSyncTests(unittest.TestCase):
             ".github/workflows/live555-sync-upstream.yml": b"name: Sync\n",
             ".github/workflows/live555-build-current.yml": b"name: Build\n",
             ".github/build/win32config.msvc": b"C_COMPILER = cl\n",
+            ".github/build/config.mingw": b"C_COMPILER = gcc\n",
             ".github/build/README.md": b"# Build instructions\n",
         }
         for path, content in self.overlay.items():
@@ -114,6 +115,7 @@ class BuildSyncTests(unittest.TestCase):
             (".github/workflows/live555-build-current.yml", "GitHub workflow path"),
             (".GitHub/Build/WIN32CONFIG.MSVC", "reserved build tooling path"),
             (".github/build/win32config.msvc/file", "reserved build tooling path"),
+            (".github/build/config.mingw", "reserved build tooling path"),
             (".github/build/README.md", "reserved build tooling path"),
         ):
             with self.subTest(path=path), self.assertRaisesRegex(InventoryError, error):

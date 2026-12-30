@@ -1,0 +1,19 @@
+# For the MSYS2 UCRT64 environment used by the build workflow.
+# MinGW lacks getifaddrs(); use LIVE555's hostname lookup fallback.
+COMPILE_OPTS =         $(INCLUDES) -I. -O2 -DSOCKLEN_T=int -DLOCALE_NOT_USED -DNO_GETIFADDRS=1
+C =                    c
+C_COMPILER =           gcc
+C_FLAGS =              $(COMPILE_OPTS) -DUSE_OUR_BZERO=1
+CPP =                  cpp
+CPLUSPLUS_COMPILER =   g++
+CPLUSPLUS_FLAGS =      $(COMPILE_OPTS) -std=c++20 -Wall -Wno-deprecated
+OBJ =                  o
+LINK =                 g++ -o 
+LINK_OPTS =            -L.
+CONSOLE_LINK_OPTS =    $(LINK_OPTS)
+LIBRARY_LINK =         ld -o 
+LIBRARY_LINK_OPTS =    $(LINK_OPTS) -r -Bstatic
+LIB_SUFFIX =           a
+LIBS_FOR_CONSOLE_APPLICATION = -lssl -lcrypto -lws2_32
+LIBS_FOR_GUI_APPLICATION = -lws2_32
+EXE =                  .exe

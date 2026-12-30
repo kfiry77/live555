@@ -27,13 +27,24 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            profile: Linux
+            profile: Linux x64
+            toolchain: gnu
+            config: linux
+          - runner: ubuntu-24.04-arm
+            profile: Linux ARM64
+            toolchain: gnu
             config: linux
           - runner: macos-15
             profile: macOS
+            toolchain: gnu
             config: macosx-bigsur
           - runner: windows-2022
             profile: Windows MSVC (no OpenSSL)
+            toolchain: msvc
+          - runner: windows-2022
+            profile: Windows MinGW-w64 UCRT64
+            toolchain: mingw
+            config: mingw
     env:
       SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
       BUILD_COMPONENTS: liveMedia groupsock UsageEnvironment BasicUsageEnvironment testProgs mediaServer proxyServer hlsProxy
@@ -47,6 +58,9 @@ jobs:
             echo "::error::Expected a full Git commit SHA for import"
             exit 1
           fi
+      - name: Keep LF line endings for MSYS2
+        if: matrix.toolchain == 'mingw'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.SOURCE_SHA }}
@@ -61,7 +75,7 @@ jobs:
           printf 'Building %s\n' "$actual"
 
       - name: Build with GNU Make
-        if: runner.os != 'Windows'
+        if: matrix.toolchain == 'gnu'
         env:
           BUILD_CONFIG: ${{ matrix.config }}
         run: |
@@ -86,8 +100,28 @@ jobs:
             make -C "$component" -j "$jobs" "${make_args[@]}" all
           done
 
+      - uses: msys2/setup-msys2@f84a36b4009b96413f91c01441130855db9392e5 # v2.9.0
+        if: matrix.toolchain == 'mingw'
+        with:
+          msystem: UCRT64
+          update: false
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-openssl
+
+      - name: Build with MinGW-w64 and GNU Make
+        if: matrix.toolchain == 'mingw'
+        shell: msys2 {0}
+        env:
+          BUILD_CONFIG: ${{ matrix.config }}
+        run: |
+          set -euo pipefail
+          cp .github/build/config.mingw "config.$BUILD_CONFIG"
+          sh ./genMakefiles "$BUILD_CONFIG"
+          for component in $BUILD_COMPONENTS; do
+            make -C "$component" -j "$(nproc)" all
+          done
+
       - name: Build with MSVC and NMake
-        if: runner.os == 'Windows'
+        if: matrix.toolchain == 'msvc'
         shell: pwsh
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -110,12 +144,16 @@ jobs:
           }
 
       - name: Check expected libraries and programs
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
           library=a
           executable=
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
-            library=lib
             executable=.exe
+          fi
+          if [[ "$TOOLCHAIN" == 'msvc' ]]; then
+            library=lib
           fi
           for output in \
             "liveMedia/libliveMedia.$library" \

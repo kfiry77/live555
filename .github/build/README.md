@@ -9,14 +9,17 @@ choose **Run workflow**, and select `import`.
 
 | Platform | Build profile |
 | --- | --- |
-| Linux | Ubuntu, `genMakefiles linux`, OpenSSL |
-| macOS | `genMakefiles macosx-bigsur`, OpenSSL |
-| Windows | x64 MSVC/NMake, `genWindowsMakefiles.cmd`, no OpenSSL |
+| Linux x64 | `ubuntu-24.04`, `genMakefiles linux`, OpenSSL |
+| Linux ARM64 | `ubuntu-24.04-arm`, `genMakefiles linux`, OpenSSL |
+| macOS | Apple Silicon `macos-15`, `genMakefiles macosx-bigsur`, OpenSSL |
+| Windows MSVC | x64 MSVC/NMake, `genWindowsMakefiles.cmd`, no OpenSSL |
+| Windows MinGW | MSYS2 UCRT64 GCC, `genMakefiles mingw`, OpenSSL |
 
 Each job reports the source commit, profile, and result. The workflow checks
 the four core libraries, test programs, media server, proxy server, and HLS
 proxy. It does not run the programs or publish binaries. The separate
 historical release validation and promotion process is not affected.
 
-The Windows [compatibility config](win32config.msvc) is used only in the build
-workspace. Release tags keep the original upstream files.
+The Windows compatibility configs for [MSVC](win32config.msvc) and
+[MinGW](config.mingw) are used only in the build workspace. Release tags keep
+the original upstream files.

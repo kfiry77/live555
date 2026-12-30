@@ -17,7 +17,11 @@ VERSION = re.compile(rb'(?m)^#define[ \t]+LIVEMEDIA_LIBRARY_VERSION_STRING[ \t]+
 MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 MAX_MEMBERS = 8192
 SYNC_PACKAGE = ".github/release_history"
-BUILD_TOOLS = frozenset({".github/build/win32config.msvc", ".github/build/README.md"})
+BUILD_TOOLS = frozenset({
+    ".github/build/win32config.msvc",
+    ".github/build/config.mingw",
+    ".github/build/README.md",
+})
 _BUILD_TOOL_PATHS = {path.lower() for path in BUILD_TOOLS}
 
 
