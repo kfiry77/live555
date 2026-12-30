@@ -5,12 +5,13 @@ from tempfile import TemporaryDirectory
 
 from .importer import IDENTITY, IMPORT_REF, TRAILER, _commit, tag_ref, tree_entries
 from .inventory import InventoryError, git
-from .snapshot import SYNC_PACKAGE, fingerprint
+from .snapshot import BUILD_TOOLS, SYNC_PACKAGE, fingerprint
 from .upstream import latest_snapshot
 
 RELEASE_TAG = re.compile(r"refs/tags/live\.([0-9]{4}\.[0-9]{2}\.[0-9]{2})")
 GIT_TIMEOUT = 120
 WORKFLOW = b".github/workflows/live555-sync-upstream.yml"
+TRUSTED_FILES = {WORKFLOW, b".github/workflows/live555-build-current.yml"} | {path.encode("ascii") for path in BUILD_TOOLS}
 MODULE = re.compile(re.escape(SYNC_PACKAGE.encode("ascii")) + rb"/[a-z_]+\.py")
 
 
@@ -42,7 +43,7 @@ def stage_import(repository, entry, files):
     checkout = tree_entries(repository, tip)
     overlay = checkout.keys() - source.keys()
     if (WORKFLOW not in overlay or any(checkout.get(path) != value for path, value in source.items())
-            or any((path != WORKFLOW and not MODULE.fullmatch(path)) or checkout[path][0] != "100644"
+            or any((path not in TRUSTED_FILES and not MODULE.fullmatch(path)) or checkout[path][0] != "100644"
                    for path in overlay)):
         raise InventoryError("import checkout must match the newest release plus trusted sync files")
 
@@ -56,7 +57,7 @@ def stage_import(repository, entry, files):
 
     release_commit = _commit(repository, entry, files, parent, {oid for _, oid in source.values()})
 
-    # Keep the release tag on the linear source-only history, and carry the workflow on import.
+    # Keep the tag on the source-only history and carry the trusted tooling on import.
     tree = git(repository, "merge-tree", "--write-tree", tip, release_commit).decode("ascii").strip()
     expected = fingerprint(files) | {path: checkout[path] for path in overlay}
     if tree_entries(repository, tree) != expected:
@@ -75,12 +76,14 @@ def push_import(repository, entry, branch_commit, release_commit):
         f"{branch_commit}:{IMPORT_REF}", f"{release_commit}:{tag_ref(entry)}", timeout=GIT_TIMEOUT)
 
 
-def sync_upstream(repository, report):
+def sync_upstream(repository, report) -> str | None:
     with TemporaryDirectory(prefix="live555-daily-") as directory:
         with latest_snapshot(Path(directory), on_discovered=report) as (entry, files):
             staged = stage_import(repository, entry, files)
         if staged is None:
             report(f"Already imported: live.{entry['date']}")
-        else:
-            push_import(repository, entry, *staged)
-            report(f"Imported: live.{entry['date']} ({staged[1]})")
+            return None
+        branch_commit, release_commit = staged
+        push_import(repository, entry, branch_commit, release_commit)
+        report(f"Imported: live.{entry['date']} ({release_commit})")
+        return branch_commit

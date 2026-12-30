@@ -1,0 +1,142 @@
+name: Build current LIVE555 source
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  push:
+    branches: [import]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact commit published to import
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'kfiry77/live555' && github.ref == 'refs/heads/import'
+    name: ${{ matrix.profile }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            profile: Linux
+            config: linux
+          - runner: macos-15
+            profile: macOS
+            config: macosx-bigsur
+          - runner: windows-2022
+            profile: Windows MSVC (no OpenSSL)
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+      BUILD_COMPONENTS: liveMedia groupsock UsageEnvironment BasicUsageEnvironment testProgs mediaServer proxyServer hlsProxy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate source revision
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full Git commit SHA for import"
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out revision
+        run: |
+          actual=$(git rev-parse --verify HEAD)
+          if [[ "$actual" != "$SOURCE_SHA" ]]; then
+            echo "::error::Checked out $actual, expected $SOURCE_SHA"
+            exit 1
+          fi
+          printf 'Building %s\n' "$actual"
+
+      - name: Build with GNU Make
+        if: runner.os != 'Windows'
+        env:
+          BUILD_CONFIG: ${{ matrix.config }}
+        run: |
+          make_args=()
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            if ! pkg-config --exists openssl; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends libssl-dev
+            fi
+            jobs=$(nproc)
+          else
+            prefix=$(brew --prefix openssl@3)
+            if [[ ! -f "$prefix/include/openssl/ssl.h" ]]; then
+              brew install openssl@3
+            fi
+            make_args+=("EXTRA_LDFLAGS=-I$prefix/include" "LINK_OPTS=-L. -L$prefix/lib")
+            jobs=$(sysctl -n hw.logicalcpu)
+          fi
+          sh ./genMakefiles "$BUILD_CONFIG"
+          read -ra components <<< "$BUILD_COMPONENTS"
+          for component in "${components[@]}"; do
+            make -C "$component" -j "$jobs" "${make_args[@]}" all
+          done
+
+      - name: Build with MSVC and NMake
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC x64 tools not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          Copy-Item -LiteralPath .github/build/win32config.msvc -Destination win32config -Force
+          & cmd.exe /d /c genWindowsMakefiles.cmd
+          if ($LASTEXITCODE -ne 0) { throw "Windows generator failed: $LASTEXITCODE" }
+          foreach ($component in ($env:BUILD_COMPONENTS -split ' ')) {
+            Push-Location $component
+            try {
+              & nmake /nologo /f "$component.mak" all
+              if ($LASTEXITCODE -ne 0) { throw "NMake failed for ${component}: $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          }
+
+      - name: Check expected libraries and programs
+        run: |
+          library=a
+          executable=
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            library=lib
+            executable=.exe
+          fi
+          for output in \
+            "liveMedia/libliveMedia.$library" \
+            "groupsock/libgroupsock.$library" \
+            "UsageEnvironment/libUsageEnvironment.$library" \
+            "BasicUsageEnvironment/libBasicUsageEnvironment.$library" \
+            "testProgs/testOnDemandRTSPServer$executable" \
+            "mediaServer/live555MediaServer$executable" \
+            "proxyServer/live555ProxyServer$executable" \
+            "hlsProxy/live555HLSProxy$executable"; do
+            if [[ ! -s "$output" ]]; then
+              echo "::error::Missing or empty build output: $output"
+              exit 1
+            fi
+          done
+
+      - name: Summarize build
+        if: always()
+        env:
+          PROFILE: ${{ matrix.profile }}
+          RESULT: ${{ job.status }}
+        run: |
+          printf 'Source: `%s`\n\nProfile: %s\n\nResult: **%s**\n' \
+            "$SOURCE_SHA" "$PROFILE" "$RESULT" >> "$GITHUB_STEP_SUMMARY"

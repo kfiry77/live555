@@ -57,7 +57,8 @@ def supervise(args):
 def main():
     parser = argparse.ArgumentParser(description="Reconstruct LIVE555 release history")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("sync-upstream", help="append the latest official release from an import checkout")
+    sync = commands.add_parser("sync-upstream", help="append the latest official release from an import checkout")
+    sync.add_argument("--github-output", type=Path, help="write the newly published import SHA as an Actions output")
     inventory = commands.add_parser("inventory", help="freeze the pinned release inventory")
     inventory.add_argument("--mirror", type=Path, required=True)
     inventory.add_argument("--cache", type=Path, required=True)
@@ -89,7 +90,10 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "sync-upstream":
-            sync_upstream(Path.cwd(), lambda message: print(message, flush=True))
+            published_sha = sync_upstream(Path.cwd(), lambda message: print(message, flush=True))
+            if published_sha is not None and args.github_output is not None:
+                with args.github_output.open("a", encoding="ascii") as output:
+                    output.write(f"published_sha={published_sha}\n")
             return 0
         if args.command in {"run", "resume"}:
             return supervise(args)

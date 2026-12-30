@@ -17,6 +17,8 @@ VERSION = re.compile(rb'(?m)^#define[ \t]+LIVEMEDIA_LIBRARY_VERSION_STRING[ \t]+
 MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 MAX_MEMBERS = 8192
 SYNC_PACKAGE = ".github/release_history"
+BUILD_TOOLS = frozenset({".github/build/win32config.msvc", ".github/build/README.md"})
+_BUILD_TOOL_PATHS = {path.lower() for path in BUILD_TOOLS}
 
 
 def verify_version(files, entry):
@@ -92,6 +94,9 @@ def _preflight(archive, *, daily):
                 raise InventoryError(f"daily archive contains a GitHub workflow path: {member.name!r}")
             if area == SYNC_PACKAGE:
                 raise InventoryError(f"daily archive contains a reserved sync tooling path: {member.name!r}")
+            if ("/".join(path[:3]).lower() in _BUILD_TOOL_PATHS
+                    or (area == ".github/build" and len(path) == 2 and not member.isdir())):
+                raise InventoryError(f"daily archive contains a reserved build tooling path: {member.name!r}")
         for depth in range(1, len(path)):
             parent = members.get(path[:depth])
             if parent is not None and not parent.isdir():

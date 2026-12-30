@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      published_sha: ${{ steps.sync.outputs.published_sha }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -27,13 +29,23 @@ jobs:
             /.github/release_history/
           sparse-checkout-cone-mode: false
       - name: Import the latest verified release
+        id: sync
         working-directory: .github
         shell: bash
         run: |
           set -euo pipefail
-          GIT_TERMINAL_PROMPT=0 python3 -m release_history sync-upstream \
+          GIT_TERMINAL_PROMPT=0 python3 -m release_history sync-upstream --github-output "$GITHUB_OUTPUT" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Summarize failure
         if: failure()
         run: |
           printf '\n**Result: failed.** See the step log for details.\n' >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: publish
+    if: needs.publish.outputs.published_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live555-build-current.yml
+    with:
+      source_sha: ${{ needs.publish.outputs.published_sha }}
