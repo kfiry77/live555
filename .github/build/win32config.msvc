@@ -1,5 +1,6 @@
 # For the Visual Studio x64 developer environment used by the build workflow.
-COMPILE_OPTS = $(INCLUDES) /nologo /O2 /MD /I. /DNO_OPENSSL=1
+# The Windows SDK lacks getifaddrs(); use LIVE555's hostname lookup fallback.
+COMPILE_OPTS = $(INCLUDES) /nologo /O2 /MD /I. /DNO_OPENSSL=1 /DNO_GETIFADDRS=1
 C = c
 C_COMPILER = cl
 C_FLAGS = $(COMPILE_OPTS)
