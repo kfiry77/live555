@@ -1,0 +1,97 @@
+name: Build current LIVE555 on Raspberry Pi
+
+on:
+  schedule:
+    - cron: '47 6 * * *'
+  push:
+    branches: [import]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# GitHub keeps one running and one pending run per group, replacing an older
+# pending run, so an offline worker accumulates at most one queued build.
+concurrency:
+  group: live555-build-raspberry-pi
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'kfiry77/live555' && github.ref == 'refs/heads/import'
+    name: Raspberry Pi OS 64-bit
+    runs-on: [self-hosted, self-hosted-rpi64]
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      BUILD_CONFIG: raspberrypi
+      # The profile's -DNO_STD_LIB=1 drops the transitive <limits.h> that liveMedia needs for UINT_MAX.
+      BUILD_CPPFLAGS: -include limits.h
+      BUILD_COMPONENTS: liveMedia groupsock UsageEnvironment BasicUsageEnvironment testProgs mediaServer proxyServer hlsProxy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate source revision
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full Git commit SHA for import"
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          clean: true
+      - name: Verify checked-out revision
+        run: |
+          actual=$(git rev-parse --verify HEAD)
+          if [[ "$actual" != "$SOURCE_SHA" ]]; then
+            echo "::error::Checked out $actual, expected $SOURCE_SHA"
+            exit 1
+          fi
+          printf 'Building %s\n' "$actual"
+
+      - name: Check preinstalled build tools
+        run: |
+          missing=()
+          for tool in cc c++ make ar; do
+            command -v "$tool" > /dev/null || missing+=("$tool")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing build tools on the Raspberry Pi worker: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Build with GNU Make
+        run: |
+          sh ./genMakefiles "$BUILD_CONFIG"
+          read -ra components <<< "$BUILD_COMPONENTS"
+          for component in "${components[@]}"; do
+            make -C "$component" -j "$(nproc)" CPPFLAGS="$BUILD_CPPFLAGS" all
+          done
+
+      - name: Check expected libraries and programs
+        run: |
+          for output in \
+            liveMedia/libliveMedia.a \
+            groupsock/libgroupsock.a \
+            UsageEnvironment/libUsageEnvironment.a \
+            BasicUsageEnvironment/libBasicUsageEnvironment.a \
+            testProgs/testOnDemandRTSPServer \
+            mediaServer/live555MediaServer \
+            proxyServer/live555ProxyServer \
+            hlsProxy/live555HLSProxy; do
+            if [[ ! -s "$output" ]]; then
+              echo "::error::Missing or empty build output: $output"
+              exit 1
+            fi
+          done
+
+      - name: Summarize build
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          printf 'Source: `%s`\n\nProfile: Raspberry Pi OS 64-bit (`genMakefiles %s`, `CPPFLAGS=%s`, no OpenSSL)\n\nResult: **%s**\n' \
+            "$SOURCE_SHA" "$BUILD_CONFIG" "$BUILD_CPPFLAGS" "$RESULT" >> "$GITHUB_STEP_SUMMARY"

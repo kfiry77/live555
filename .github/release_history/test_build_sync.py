@@ -32,6 +32,7 @@ class BuildSyncTests(unittest.TestCase):
         self.overlay = {
             ".github/workflows/live555-sync-upstream.yml": b"name: Sync\n",
             ".github/workflows/live555-build-current.yml": b"name: Build\n",
+            ".github/workflows/live555-build-raspberry-pi.yml": b"name: Build on Raspberry Pi\n",
             ".github/build/win32config.msvc": b"C_COMPILER = cl\n",
             ".github/build/config.mingw": b"C_COMPILER = gcc\n",
             ".github/build/README.md": b"# Build instructions\n",
@@ -113,6 +114,7 @@ class BuildSyncTests(unittest.TestCase):
     def test_archive_cannot_supply_trusted_build_files(self):
         for path, error in (
             (".github/workflows/live555-build-current.yml", "GitHub workflow path"),
+            (".github/workflows/live555-build-raspberry-pi.yml", "GitHub workflow path"),
             (".GitHub/Build/WIN32CONFIG.MSVC", "reserved build tooling path"),
             (".github/build/win32config.msvc/file", "reserved build tooling path"),
             (".github/build/config.mingw", "reserved build tooling path"),

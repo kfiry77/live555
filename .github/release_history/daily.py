@@ -11,7 +11,11 @@ from .upstream import latest_snapshot
 RELEASE_TAG = re.compile(r"refs/tags/live\.([0-9]{4}\.[0-9]{2}\.[0-9]{2})")
 GIT_TIMEOUT = 120
 WORKFLOW = b".github/workflows/live555-sync-upstream.yml"
-TRUSTED_FILES = {WORKFLOW, b".github/workflows/live555-build-current.yml"} | {path.encode("ascii") for path in BUILD_TOOLS}
+TRUSTED_FILES = {
+    WORKFLOW,
+    b".github/workflows/live555-build-current.yml",
+    b".github/workflows/live555-build-raspberry-pi.yml",
+} | {path.encode("ascii") for path in BUILD_TOOLS}
 MODULE = re.compile(re.escape(SYNC_PACKAGE.encode("ascii")) + rb"/[a-z_]+\.py")
 
 
